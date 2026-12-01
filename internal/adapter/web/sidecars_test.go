@@ -623,10 +623,25 @@ func TestAQueuedSendOnTheOtherSidecarRunsAfterTheOwnersTurn(t *testing.T) {
 	if got := b.sentContents(); len(got) != 0 {
 		t.Fatalf("pod-b started %v as a second turn while pod-a owns the conversation", got)
 	}
+	if w := b.sendWithMode(t, "conv", "redirect", sendModeSteer); w.Code != http.StatusAccepted {
+		t.Fatalf("steer on pod-b = %d %s", w.Code, w.Body.String())
+	}
+	if w := b.sendWithMode(t, "conv", "now", sendModeInterrupt); w.Code != http.StatusAccepted {
+		t.Fatalf("interrupt on pod-b = %d %s", w.Code, w.Body.String())
+	}
+	b.mu.Lock()
+	feedback := len(b.feedback)
+	b.mu.Unlock()
+	if feedback != 0 {
+		t.Fatalf("pod-b sent %d feedback messages to its own agent, which is not running the turn", feedback)
+	}
+	if got := a.sentContents(); len(got) != 1 {
+		t.Fatalf("pod-a forwarded %v before its turn ended, want the interrupt to wait in place", got)
+	}
 
 	a.agentSays(t, "conv", pb.ContentChunk_END, "done")
-	if got := a.sentContents(); len(got) != 2 || got[1] != "second" {
-		t.Fatalf("pod-a forwarded %v, want the waiting message to run after its turn", got)
+	if got := a.sentContents(); len(got) != 2 || got[1] != "redirect" {
+		t.Fatalf("pod-a forwarded %v, want the steer lane to run first after its turn", got)
 	}
 }
 

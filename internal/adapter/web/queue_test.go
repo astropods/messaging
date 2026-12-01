@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/astropods/messaging/internal/authz"
 	"github.com/astropods/messaging/internal/store"
 	"github.com/astropods/messaging/internal/store/chatstore"
 	pb "github.com/astropods/messaging/pkg/gen/astro/messaging/v1"
@@ -467,8 +469,10 @@ func TestReplacingAWaitingMessageChangesWhatRunsButNotAHeldSteer(t *testing.T) {
 	mustStatus(t, q.route(q.h.HandleUpdateQueued, http.MethodPut, q.queuedID("steered"), "", `{"content":"x"}`), http.StatusConflict)
 
 	q.reply(pb.ContentChunk_END, "")
-	if got := q.contents(); !equalStrings(got, []string{"q1", "final"}) {
-		t.Fatalf("forwarded = %v, want the replaced text to run and the held steer to wait for its outcome", got)
+	q.reply(pb.ContentChunk_START, "")
+	q.reply(pb.ContentChunk_END, "")
+	if got := q.contents(); !equalStrings(got, []string{"q1", "steered", "final"}) {
+		t.Fatalf("forwarded = %v, want the replaced text to run, after the steer the ended turn never delivered", got)
 	}
 }
 
@@ -564,5 +568,93 @@ func TestABareClaimAtTheEndOfATurnDoesNotHoldBackItsFinish(t *testing.T) {
 	q.reply(pb.ContentChunk_START, "")
 	if !q.a.startNextQueued(t.Context(), "conv-1") {
 		t.Fatal("a started turn did not withhold the finish")
+	}
+}
+
+// fakeAuthz answers each Authorize call in turn; the last answer repeats.
+type fakeAuthz struct {
+	mu      sync.Mutex
+	answers []authz.Result
+	errs    []error
+}
+
+func (f *fakeAuthz) Authorize(context.Context, string, string, string, string) (authz.Result, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	res, err := f.answers[0], f.errs[0]
+	if len(f.answers) > 1 {
+		f.answers, f.errs = f.answers[1:], f.errs[1:]
+	}
+	return res, err
+}
+
+func TestASynchronousTransportCanRunAQueuedMessageWithoutDeadlock(t *testing.T) {
+	q := newQueueChat(t, nil)
+	// A synchronous transport delivers the whole reply, END included, before msgHandler returns.
+	q.h.SetMessageHandler(func(_ context.Context, msg *pb.Message) error {
+		q.mu.Lock()
+		q.forwarded = append(q.forwarded, msg)
+		q.mu.Unlock()
+		if msg.Content == "queued" {
+			q.reply(pb.ContentChunk_START, "")
+			q.reply(pb.ContentChunk_END, "done")
+		}
+		return nil
+	})
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	mustStatus(t, q.send("queued", sendModeQueue), http.StatusAccepted)
+
+	ended := make(chan struct{})
+	go func() {
+		q.reply(pb.ContentChunk_END, "")
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("END of a turn whose queued follow-up replies synchronously never returned")
+	}
+	if got := q.contents(); !equalStrings(got, []string{"q1", "queued"}) {
+		t.Fatalf("forwarded = %v", got)
+	}
+	if !strings.Contains(strings.Join(eventNames(q.events()), ","), EventFinish) {
+		t.Fatal("the synchronous follow-up ended without a finish")
+	}
+}
+
+func TestASteerStillHeldAtTheEndOfATurnRunsNext(t *testing.T) {
+	q := newQueueChat(t, &pb.AgentConfig{SupportsSteering: true})
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	mustStatus(t, q.send("late steer", sendModeSteer), http.StatusAccepted)
+
+	q.reply(pb.ContentChunk_END, "answer")
+
+	if got := q.contents(); !equalStrings(got, []string{"q1", "late steer"}) {
+		t.Fatalf("forwarded = %v, want a steer the agent never delivered to run as the next turn", got)
+	}
+}
+
+func TestAnAuthzErrorAtDispatchKeepsTheMessageAndPausesTheQueue(t *testing.T) {
+	q := newQueueChat(t, nil)
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	mustStatus(t, q.send("waiting", sendModeQueue), http.StatusAccepted)
+	q.h.SetAuthorizer(&fakeAuthz{answers: []authz.Result{{}}, errs: []error{errors.New("authz unreachable")}})
+
+	q.reply(pb.ContentChunk_END, "")
+
+	if items := q.queued(); len(items) != 1 || items[0].Content != "waiting" {
+		t.Fatalf("queue = %+v, want the message kept through a failed access check", items)
+	}
+	if paused, err := q.st.QueuePaused(t.Context(), "conv-1"); err != nil || !paused {
+		t.Fatalf("paused = %v (err %v), want the queue paused", paused, err)
+	}
+
+	q.h.SetAuthorizer(&fakeAuthz{answers: []authz.Result{{Allowed: true}, {Allowed: false}}, errs: []error{nil, nil}})
+	mustStatus(t, q.route(q.h.HandleInterruptQueued, http.MethodPost, q.queuedID("waiting"), "/interrupt", ""), http.StatusAccepted)
+	if n := len(q.queued()); n != 0 {
+		t.Fatalf("%d waiting, want a message from a user without access dropped", n)
 	}
 }

@@ -18,7 +18,7 @@ When a turn ends normally, the sidecar starts the next waiting message as a new 
 
 An agent's `SteerOutcome` settles a forwarded steer. When the agent delivers it, the sidecar saves the partial reply, adds the user row, and continues the reply in a new bubble, so the thread reads in the order the model saw it. When the agent refuses it, the message waits for the turn to end.
 
-A dispatch takes the same cross-sidecar turn claim as a send. When it fails before the user row is saved, the message goes back in its place. A stop, an agent error, a failed forward, or a failed dispatch pauses the queue, because the next message was likely written for a reply that did not finish. The pause holds across reloads (`queue_paused` on the conversation read). The next user send resumes it, and so does running a waiting message by hand.
+A dispatch takes the same cross-sidecar turn claim as a send. When it fails before the user row is saved, the message goes back in its place. An access check that errors at dispatch keeps the message, and only a denial drops it. A stop, an agent error, a failed forward, or a failed dispatch pauses the queue, because the next message was likely written for a reply that did not finish. The pause holds across reloads (`queue_paused` on the conversation read). The next user send resumes it, and so does running a waiting message by hand.
 
 | Route | Purpose |
 |---|---|
@@ -28,9 +28,9 @@ A dispatch takes the same cross-sidecar turn claim as a send. When it fails befo
 
 Every change to the waiting messages broadcasts a `queue` SSE event with the full list and the pause flag. The conversation read carries the same list as `queued_messages`. `GET /api/agent/config` reports `capabilities.queue` (the sidecar has a chat store) and `capabilities.steer_in_turn` (the agent also sets `supports_steering`).
 
-A per-conversation queue lock orders a dispatch against an enqueue's insert-then-recheck, and a dispatch holds it until its turn starts. So a message sent as a turn ends is never stranded with no turn to start it (`TestAMessageQueuedAsTheTurnEndsIsNeverStranded`). The end of a turn withholds `finish` only when another dispatch really started the next turn. A claim that starts no turn, such as a branch switch, never holds it back (`TestABareClaimAtTheEndOfATurnDoesNotHoldBackItsFinish`).
+A per-conversation queue lock orders a dispatch's claim-then-pop against an enqueue's insert-then-recheck. So a message sent as a turn ends is never stranded with no turn to start it (`TestAMessageQueuedAsTheTurnEndsIsNeverStranded`). The lock is released before the forward, because a synchronous transport (`AGENT_TRANSPORT=agentcore`) delivers the reply's END, which dispatches again, before the forward returns (`TestASynchronousTransportCanRunAQueuedMessageWithoutDeadlock`). The end of a turn withholds `finish` only when another dispatch already started the next turn. A claim that starts no turn, such as a branch switch, never holds it back (`TestABareClaimAtTheEndOfATurnDoesNotHoldBackItsFinish`).
 
-An interrupt returns steers the halted turn held to waiting. A late `SteerOutcome` for a steer that is no longer held is ignored, so it cannot land in the turn that replaced its own.
+An agent reports a delivered steer before the turn's END, so at END any steer still held was never delivered: it returns to waiting and runs next (`TestASteerStillHeldAtTheEndOfATurnRunsNext`). An interrupt returns steers the halted turn held to waiting. A late `SteerOutcome` for a steer that is no longer held is ignored, so it cannot land in the turn that replaced its own.
 
 Room chats do not queue, because their send carries a grant the sidecar keeps only in memory. Edits do not queue either. With several sidecars sharing Postgres, a send with a mode on a sidecar that does not own the turn waits in the shared queue, and the owner runs it when its turn ends. An interrupt or in-turn steer there leaves the message waiting in place (`TestAQueuedSendOnTheOtherSidecarRunsAfterTheOwnersTurn`).
 

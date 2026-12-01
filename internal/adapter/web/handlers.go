@@ -290,8 +290,11 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 			writeTurnInProgress(w)
 			return
 		}
-		defer h.turns.release(conversationID)
 		owned, err := h.clusterClaim(r.Context(), conversationID)
+		if err != nil || !owned {
+			// Released first: a held local claim would make the other sidecar's turn look like this one's.
+			h.turns.release(conversationID)
+		}
 		if err != nil {
 			http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
 			return
@@ -304,6 +307,7 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 			writeTurnInProgress(w)
 			return
 		}
+		defer h.turns.release(conversationID)
 	}
 
 	resp, fail := h.startUserTurn(ctx, conversationID, session, req, roomID, r.Header.Get(HeaderRoomGrant), false)

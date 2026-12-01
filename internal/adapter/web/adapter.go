@@ -497,6 +497,7 @@ func (a *WebAdapter) HandleAgentResponse(ctx context.Context, response *pb.Agent
 			if a.turns != nil {
 				pending = a.turns.endTurn(conversationID)
 			}
+			a.handlers.returnHeldSteers(ctx, conversationID)
 			if !a.startPendingRespond(ctx, conversationID, pending) && !a.startNextQueued(ctx, conversationID) {
 				a.connManager.Broadcast(conversationID, NewFinishEvent(response.ResponseId))
 			}

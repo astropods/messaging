@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -105,6 +106,10 @@ func (h *Handlers) handleQueuedSend(w http.ResponseWriter, r *http.Request, sess
 		Model:           req.Model,
 		SenderJSON:      string(sender),
 	})
+	if errors.Is(err, chatstore.ErrQueueConversationGone) {
+		http.Error(w, "conversation not found", http.StatusNotFound)
+		return
+	}
 	if errors.Is(err, chatstore.ErrQueueFull) {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":             "queue_full",
@@ -173,33 +178,25 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 	if !h.queueSupported() {
 		return dispatchNone
 	}
-	// Held until the turn starts, so a racing dispatch sees either no turn or a started one.
+	// Released before the forward: a synchronous transport delivers the reply's END, which dispatches again, before msgHandler returns.
 	mu := h.queueLock(conversationID)
 	mu.Lock()
-	defer mu.Unlock()
 	if !h.turns.claim(conversationID) {
-		if h.turns.hasStartedTurn(conversationID) {
+		started := h.turns.hasStartedTurn(conversationID)
+		mu.Unlock()
+		if started {
 			return dispatchBusy
 		}
 		return dispatchNone
 	}
-	defer h.turns.release(conversationID)
-	if owned, err := h.clusterClaim(ctx, conversationID); err != nil || !owned {
+	release := func() { h.turns.release(conversationID) }
+	item, ok := h.popForDispatch(ctx, conversationID, id)
+	mu.Unlock()
+	if !ok {
+		release()
 		return dispatchNone
 	}
-	if id == "" {
-		paused, err := h.chatStore.QueuePaused(ctx, conversationID)
-		if err != nil || paused {
-			return dispatchNone
-		}
-	}
-	item, ok, err := h.chatStore.PopQueued(ctx, conversationID, id, false)
-	if err != nil {
-		slog.Error("[Web] chat pop queued failed", "conversation", conversationID, "err", err)
-	}
-	if err != nil || !ok {
-		return dispatchNone
-	}
+	defer release()
 
 	var sender queuedSender
 	_ = json.Unmarshal([]byte(item.SenderJSON), &sender)
@@ -208,7 +205,13 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 	}
 	session := &Session{UserID: sender.UserID, Username: sender.Username, Email: sender.Email, AvatarURL: sender.AvatarURL}
 
-	if !h.stillAuthorized(ctx, session.UserID) {
+	allowed, err := h.stillAuthorized(ctx, session.UserID)
+	if err != nil {
+		h.failDispatch(ctx, conversationID, item, "We couldn't check your access to this agent.")
+		return dispatchNone
+	}
+	if !allowed {
+		h.pauseQueue(ctx, conversationID)
 		h.broadcastQueue(ctx, conversationID)
 		h.sendErrorEvent(conversationID, "QUEUED_MESSAGE_REFUSED", "You no longer have access to this agent, so a waiting message was not sent.")
 		return dispatchNone
@@ -223,32 +226,73 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 	}
 	_, fail := h.startUserTurn(ctx, conversationID, session, req, "", "", true)
 	if fail != nil {
-		if !fail.persisted {
-			if err := h.chatStore.RestoreQueued(ctx, item); err != nil {
-				slog.Error("[Web] chat restore queued failed", "conversation", conversationID, "err", err)
-			}
+		if fail.persisted {
+			h.pauseQueue(ctx, conversationID)
+			h.broadcastQueue(ctx, conversationID)
+		} else {
+			h.failDispatch(ctx, conversationID, item, fail.notice)
 		}
-		h.pauseQueue(ctx, conversationID)
-		if fail.notice != "" {
-			h.sendErrorEvent(conversationID, "QUEUED_MESSAGE_FAILED", "A waiting message could not be sent: "+fail.notice)
-		}
-		h.broadcastQueue(ctx, conversationID)
 		return dispatchNone
 	}
 	h.broadcastQueue(ctx, conversationID)
 	return dispatchStarted
 }
 
-func (h *Handlers) stillAuthorized(ctx context.Context, userID string) bool {
+func (h *Handlers) popForDispatch(ctx context.Context, conversationID, id string) (chatstore.QueuedMessage, bool) {
+	if owned, err := h.clusterClaim(ctx, conversationID); err != nil || !owned {
+		return chatstore.QueuedMessage{}, false
+	}
+	if id == "" {
+		paused, err := h.chatStore.QueuePaused(ctx, conversationID)
+		if err != nil || paused {
+			return chatstore.QueuedMessage{}, false
+		}
+	}
+	item, ok, err := h.chatStore.PopQueued(ctx, conversationID, id, false)
+	if err != nil {
+		slog.Error("[Web] chat pop queued failed", "conversation", conversationID, "err", err)
+	}
+	return item, err == nil && ok
+}
+
+// failDispatch puts back a message that never reached the thread, so a failure pauses the queue without losing it.
+func (h *Handlers) failDispatch(ctx context.Context, conversationID string, item chatstore.QueuedMessage, notice string) {
+	if err := h.chatStore.RestoreQueued(ctx, item); err != nil {
+		slog.Error("[Web] chat restore queued failed", "conversation", conversationID, "err", err)
+	}
+	h.pauseQueue(ctx, conversationID)
+	if notice != "" {
+		h.sendErrorEvent(conversationID, "QUEUED_MESSAGE_FAILED", "A waiting message could not be sent: "+notice)
+	}
+	h.broadcastQueue(ctx, conversationID)
+}
+
+// returnHeldSteers runs at a turn's END: an agent reports a delivered steer before END, so one still held was never delivered.
+func (h *Handlers) returnHeldSteers(ctx context.Context, conversationID string) {
+	if !h.queueSupported() {
+		return
+	}
+	items, err := h.chatStore.ListQueued(ctx, conversationID)
+	if err != nil || !slices.ContainsFunc(items, func(m chatstore.QueuedMessage) bool { return m.Forwarded }) {
+		return
+	}
+	if err := h.chatStore.ClearForwarded(ctx, conversationID); err != nil {
+		slog.Error("[Web] chat clear forwarded failed", "conversation", conversationID, "err", err)
+		return
+	}
+	h.broadcastQueue(ctx, conversationID)
+}
+
+func (h *Handlers) stillAuthorized(ctx context.Context, userID string) (bool, error) {
 	if h.authz == nil {
-		return true
+		return true, nil
 	}
 	res, err := h.authz.Authorize(ctx, authz.IdentityTypeUser, userID, authz.AdapterWeb, "")
 	if err != nil {
 		slog.Warn("[Web] authz check for queued message failed", "user_id", userID, "err", err) //nolint:gosec // userID comes from a trusted header at enqueue time
-		return false
+		return false, err
 	}
-	return res.Allowed
+	return res.Allowed, nil
 }
 
 func (h *Handlers) interruptWith(ctx context.Context, conversationID, id string, user *pb.User) {
