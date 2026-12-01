@@ -1,0 +1,22 @@
+# Summary
+
+The chat store can now hold user messages that wait for a conversation's running turn. A web chat user can send while the agent replies, and that message has to survive a page reload, a sidecar restart, and a turn that ends while the request is in flight. Holding the messages in memory would lose them in all three cases.
+
+Nothing reads or writes the new table until the web adapter uses it.
+
+# Design
+
+A `queued_messages` table holds each waiting message with its lane, a per-conversation sequence number, the content, the attachments, the model pick, and the sender's identity at send time. `conversations.queue_paused` stops dispatch for one conversation.
+
+| Rule | How the store enforces it |
+|---|---|
+| Steers run before queued messages | Two lanes. `ListQueued` and `PopQueued` order by lane (`steer` first), then by sequence number. |
+| Bounded per conversation | `Enqueue` refuses past `MaxQueuedPerConversation` (10) with `ErrQueueFull`. The count and the insert run in one conversation-locked transaction. |
+| One dispatch per message | `PopQueued` reads and deletes the row in one conversation-locked transaction, so two sidecars cannot both take it. |
+| No edits to a message the agent holds | `forwarded` marks a steer the agent holds in its running turn. `RemoveQueued` and `UpdateQueued` return `ErrQueuedForwarded` for it. `ClearForwarded` returns every forwarded row to waiting after a stop. |
+
+SQLite gets the table at startup and the column through `ensureColumn`. Postgres gets both in schema version 3. The tests run against both stores (`internal/store/chatstore/queue_test.go`; Postgres when `CHAT_TEST_DATABASE_URL` is set).
+
+# Migration
+
+None. Both stores migrate on startup.

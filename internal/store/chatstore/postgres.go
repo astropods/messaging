@@ -95,6 +95,24 @@ CREATE TABLE slack_events (
 );
 CREATE INDEX idx_slack_events_seen ON slack_events (seen_at);
 `,
+	`
+ALTER TABLE conversations ADD COLUMN queue_paused INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE queued_messages (
+	id              TEXT    PRIMARY KEY,
+	conversation_id TEXT    NOT NULL,
+	user_id         TEXT    NOT NULL,
+	lane            TEXT    NOT NULL,
+	seq             BIGINT  NOT NULL,
+	content         TEXT    NOT NULL,
+	attachments     TEXT    NOT NULL DEFAULT '',
+	model           TEXT    NOT NULL DEFAULT '',
+	sender          TEXT    NOT NULL DEFAULT '',
+	forwarded       INTEGER NOT NULL DEFAULT 0,
+	created_at      BIGINT  NOT NULL
+);
+CREATE INDEX idx_queued_messages_conv ON queued_messages (conversation_id, seq);
+`,
 }
 
 // OpenPostgres connects to the database at url and migrates the astro_messaging schema.

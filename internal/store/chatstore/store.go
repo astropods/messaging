@@ -147,6 +147,22 @@ CREATE TABLE IF NOT EXISTS interactions (
 );
 CREATE INDEX IF NOT EXISTS idx_interactions_pending
 	ON interactions(conversation_id, seq) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS queued_messages (
+	id              TEXT    PRIMARY KEY,
+	conversation_id TEXT    NOT NULL,
+	user_id         TEXT    NOT NULL,
+	lane            TEXT    NOT NULL,
+	seq             INTEGER NOT NULL,
+	content         TEXT    NOT NULL,
+	attachments     TEXT    NOT NULL DEFAULT '',
+	model           TEXT    NOT NULL DEFAULT '',
+	sender          TEXT    NOT NULL DEFAULT '',
+	forwarded       INTEGER NOT NULL DEFAULT 0,
+	created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_queued_messages_conv
+	ON queued_messages(conversation_id, seq);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("chat sqlite schema: %w", err)
@@ -174,7 +190,7 @@ CREATE INDEX IF NOT EXISTS idx_interactions_pending
 			return err
 		}
 	}
-	return nil
+	return ensureColumn(db, "conversations", "queue_paused", "INTEGER NOT NULL DEFAULT 0")
 }
 
 // ensureColumn adds a column to a table if it is not already present. Used for
