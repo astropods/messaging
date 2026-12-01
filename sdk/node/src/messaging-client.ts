@@ -243,7 +243,7 @@ export interface SavedMessage {
 // proto-loader flattens the oneof, so only one of the feedback fields below
 // is populated on any given event.
 //
-// The non-`reaction` / non-`text` / non-`renderableResponse` variants are typed
+// The non-`reaction` / non-`text` / non-`renderableResponse` / non-`steer` variants are typed
 // as opaque records on purpose: SDK consumers should switch on the
 // FeedbackEvent.kind string rather than read these proto shapes directly, so
 // over-exposing them just adds API surface that callers shouldn't be touching.

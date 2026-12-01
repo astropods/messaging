@@ -37,6 +37,7 @@ message AgentResponse {
 }
 
 // The agent's answer to a SteerMessage. Undelivered messages run as the next turn.
+// Send it before the turn's END: a steer with no outcome by END runs as the next turn.
 message SteerOutcome {
   string message_id = 1;                  // Matches SteerMessage.message_id
   bool delivered = 2;                     // Added to the running turn before a model call
