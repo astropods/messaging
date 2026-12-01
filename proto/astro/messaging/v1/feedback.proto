@@ -99,8 +99,8 @@ message TextFeedback {
   string prompt = 2;                      // Label/title shown above the textbox (optional)
 }
 
-// A user message for the running turn, added before the agent's next model call.
-// Sent only to agents that set AgentConfig.supports_steering.
+// A user message for the turn running when the sidecar sends it, added before the
+// agent's next model call. Sent only to agents that set AgentConfig.supports_steering.
 message SteerMessage {
   string message_id = 1;
   string content = 2;

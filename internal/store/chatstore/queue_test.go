@@ -265,3 +265,42 @@ func TestADeletedChatTakesNoWaitingMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdatingAWaitingMessageReplacesWhatRuns(t *testing.T) {
+	for name, st := range queueStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
+			m, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "user-1", Content: "draft", Model: "m1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := st.UpdateQueued(ctx, "conv-1", "user-1", m.ID, "final", `[{"key":"k"}]`, "m2"); err != nil || !ok {
+				t.Fatalf("update = %v, %v", ok, err)
+			}
+			if ok, _ := st.UpdateQueued(ctx, "conv-1", "user-2", m.ID, "theirs", "", ""); ok {
+				t.Fatal("another user replaced the message")
+			}
+			got, _, err := st.PopQueued(ctx, "conv-1", "", false)
+			if err != nil || got.Content != "final" || got.AttachmentsJSON != `[{"key":"k"}]` || got.Model != "m2" {
+				t.Fatalf("popped = %+v, %v, want the replaced content, attachments and model", got, err)
+			}
+		})
+	}
+}
+
+func TestOnlyASteerCanBeHeldByTheAgent(t *testing.T) {
+	for name, st := range queueStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
+			m, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Lane: LaneQueue, Content: "q"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, _ := st.SetQueuedForwarded(ctx, "conv-1", m.ID, true); ok {
+				t.Fatal("a queue-lane message was marked as held, so the next pop would skip it")
+			}
+		})
+	}
+}

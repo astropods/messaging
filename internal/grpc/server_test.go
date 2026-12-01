@@ -1770,6 +1770,21 @@ func TestHandleIncomingFeedback_SendErrorBubbles(t *testing.T) {
 	}
 }
 
+func TestAgentResponseTypeLabelsSteerOutcomes(t *testing.T) {
+	for _, tt := range []struct {
+		r    *pb.AgentResponse
+		want string
+	}{
+		{&pb.AgentResponse{Payload: &pb.AgentResponse_SteerOutcome{SteerOutcome: &pb.SteerOutcome{}}}, "steer_outcome"},
+		{&pb.AgentResponse{Payload: &pb.AgentResponse_Content{Content: &pb.ContentChunk{}}}, "content"},
+		{&pb.AgentResponse{}, "unknown"},
+	} {
+		if got := agentResponseType(tt.r); got != tt.want {
+			t.Errorf("agentResponseType(%T) = %q, want %q; a wrong label hides steering in the metrics", tt.r.Payload, got, tt.want)
+		}
+	}
+}
+
 func TestFeedbackKind(t *testing.T) {
 	tests := []struct {
 		name string
