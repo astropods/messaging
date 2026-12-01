@@ -626,8 +626,8 @@ func TestAQueuedSendOnTheOtherSidecarRunsAfterTheOwnersTurn(t *testing.T) {
 	if w := b.sendWithMode(t, "conv", "redirect", sendModeSteer); w.Code != http.StatusAccepted {
 		t.Fatalf("steer on pod-b = %d %s", w.Code, w.Body.String())
 	}
-	if w := b.sendWithMode(t, "conv", "now", sendModeInterrupt); w.Code != http.StatusAccepted {
-		t.Fatalf("interrupt on pod-b = %d %s", w.Code, w.Body.String())
+	if w := b.sendWithMode(t, "conv", "now", sendModeInterrupt); w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivery":"next_turn"`) {
+		t.Fatalf("interrupt on pod-b = %d %s, want 202 next_turn: nothing started there", w.Code, w.Body.String())
 	}
 	b.mu.Lock()
 	feedback := len(b.feedback)

@@ -658,3 +658,47 @@ func TestAnAuthzErrorAtDispatchKeepsTheMessageAndPausesTheQueue(t *testing.T) {
 		t.Fatalf("%d waiting, want a message from a user without access dropped", n)
 	}
 }
+
+func TestARefusedSteerWhoseTurnAlreadyEndedStillRuns(t *testing.T) {
+	q := newQueueChat(t, &pb.AgentConfig{SupportsSteering: true})
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	w := q.send("steer", sendModeSteer)
+	mustStatus(t, w, http.StatusAccepted)
+	var resp queuedSendResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	// The turn ends on a path that left the steer held, as when END raced the forward.
+	q.h.turns.clear("conv-1")
+
+	if err := q.a.HandleAgentResponse(t.Context(), &pb.AgentResponse{
+		ConversationId: "conv-1",
+		Payload:        &pb.AgentResponse_SteerOutcome{SteerOutcome: &pb.SteerOutcome{MessageId: resp.QueueItemID, Reason: "no-run"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.contents(); !equalStrings(got, []string{"q1", "steer"}) {
+		t.Fatalf("forwarded = %v, want the refused steer to start a turn when none is running", got)
+	}
+}
+
+func TestAFailedSendStillLetsAWaitingMessageRun(t *testing.T) {
+	q := newQueueChat(t, nil)
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	q.reply(pb.ContentChunk_END, "")
+	// A queued send whose recheck met this send's claim left its message waiting.
+	if _, err := q.st.Enqueue(t.Context(), chatstore.QueuedMessage{ConversationID: "conv-1", UserID: "user-1", Content: "waiting"}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/conversations/conv-1/messages",
+		strings.NewReader(`{"content":"x","attachments":[{"key":"missing"}]}`))
+	req.Header.Set("X-User-ID", "user-1")
+	req.SetPathValue("id", "conv-1")
+	w := httptest.NewRecorder()
+	q.h.HandleSendMessage(w, req)
+	mustStatus(t, w, http.StatusBadRequest)
+
+	if got := q.contents(); !equalStrings(got, []string{"q1", "waiting"}) {
+		t.Fatalf("forwarded = %v, want the waiting message run once the failed send let go of the turn", got)
+	}
+}

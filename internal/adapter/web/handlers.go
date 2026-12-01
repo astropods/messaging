@@ -312,6 +312,11 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	resp, fail := h.startUserTurn(ctx, conversationID, session, req, roomID, r.Header.Get(HeaderRoomGrant), false)
 	if fail != nil {
+		if h.turns != nil && !h.turns.hasStartedTurn(conversationID) {
+			// This claim started nothing, and it may have turned away a queued send's recheck.
+			h.turns.release(conversationID)
+			h.startNextQueued(context.WithoutCancel(ctx), conversationID, "")
+		}
 		fail.write(w)
 		return
 	}

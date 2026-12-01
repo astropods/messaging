@@ -127,12 +127,13 @@ func (h *Handlers) handleQueuedSend(w http.ResponseWriter, r *http.Request, sess
 	user := &pb.User{Id: session.UserID, Username: session.Username}
 	switch {
 	case req.Mode == sendModeInterrupt:
-		delivery = "now"
 		h.broadcastQueue(ctx, conversationID)
-		h.interruptWith(ctx, conversationID, item.ID, user)
+		if h.interruptWith(ctx, conversationID, item.ID, user) == dispatchStarted {
+			delivery = "now"
+		}
 		writeJSON(w, http.StatusAccepted, queuedSendResponse{Queued: true, QueueItemID: item.ID, Delivery: delivery})
 		return
-	case req.Mode == sendModeSteer && len(attachments) == 0 && h.steeringSupported() && h.remoteOwner(ctx, conversationID) == "":
+	case req.Mode == sendModeSteer && len(attachments) == 0 && h.steeringSupported() && h.turns.hasStartedTurn(conversationID):
 		if h.forwardSteer(ctx, conversationID, item, user) {
 			delivery = "in_turn"
 		}
@@ -191,11 +192,13 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 	}
 	release := func() { h.turns.release(conversationID) }
 	item, ok := h.popForDispatch(ctx, conversationID, id)
-	mu.Unlock()
 	if !ok {
+		// Under the lock, so an enqueue's recheck never meets a claim that is about to start nothing.
 		release()
+		mu.Unlock()
 		return dispatchNone
 	}
+	mu.Unlock()
 	defer release()
 
 	var sender queuedSender
@@ -226,10 +229,8 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 	}
 	_, fail := h.startUserTurn(ctx, conversationID, session, req, "", "", true)
 	if fail != nil {
-		if fail.persisted {
-			h.pauseQueue(ctx, conversationID)
-			h.broadcastQueue(ctx, conversationID)
-		} else {
+		// A persisted failure is a failed forward, which already paused the queue.
+		if !fail.persisted {
 			h.failDispatch(ctx, conversationID, item, fail.notice)
 		}
 		return dispatchNone
@@ -295,16 +296,16 @@ func (h *Handlers) stillAuthorized(ctx context.Context, userID string) (bool, er
 	return res.Allowed, nil
 }
 
-func (h *Handlers) interruptWith(ctx context.Context, conversationID, id string, user *pb.User) {
+func (h *Handlers) interruptWith(ctx context.Context, conversationID, id string, user *pb.User) dispatch {
 	if owner := h.remoteOwner(ctx, conversationID); owner != "" {
 		// The message waits in place: the owner runs it when its turn ends.
-		return
+		return dispatchNone
 	}
 	h.haltTurn(ctx, conversationID, user)
 	if err := h.chatStore.ClearForwarded(ctx, conversationID); err != nil {
 		slog.Error("[Web] chat clear forwarded failed", "conversation", conversationID, "err", err)
 	}
-	h.startNextQueued(context.WithoutCancel(ctx), conversationID, id)
+	return h.startNextQueued(context.WithoutCancel(ctx), conversationID, id)
 }
 
 func (h *Handlers) forwardSteer(ctx context.Context, conversationID string, item chatstore.QueuedMessage, user *pb.User) bool {
@@ -342,6 +343,8 @@ func (h *Handlers) applySteerOutcome(ctx context.Context, conversationID string,
 	if !outcome.GetDelivered() {
 		if changed, _ := h.chatStore.SetQueuedForwarded(ctx, conversationID, outcome.GetMessageId(), false); changed {
 			h.broadcastQueue(ctx, conversationID)
+			// The turn may have ended while the agent held it; with no turn running this one starts it.
+			h.startNextQueued(context.WithoutCancel(ctx), conversationID, "")
 		}
 		return
 	}
