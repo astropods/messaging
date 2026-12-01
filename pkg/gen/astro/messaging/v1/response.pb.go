@@ -601,6 +601,7 @@ func (*AgentResponse_Renderable) isAgentResponse_Payload() {}
 func (*AgentResponse_SteerOutcome) isAgentResponse_Payload() {}
 
 // The agent's answer to a SteerMessage. Undelivered messages run as the next turn.
+// Send it before the turn's END: a steer with no outcome by END runs as the next turn.
 type SteerOutcome struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	MessageId     string                 `protobuf:"bytes,1,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"` // Matches SteerMessage.message_id
