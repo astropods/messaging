@@ -22,6 +22,13 @@ func queueStores(t *testing.T) map[string]*Store {
 	return stores
 }
 
+func seedQueueConversation(t *testing.T, st *Store, conversationID string) {
+	t.Helper()
+	if _, err := st.EnsureForSend(t.Context(), conversationID, "user-1", "t"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTheQueueDispatchesSteersFirstThenQueuedInOrder(t *testing.T) {
 	for name, st := range queueStores(t) {
 		t.Run(name, func(t *testing.T) {
@@ -62,6 +69,7 @@ func TestAForwardedSteerCannotBeRemovedOrChanged(t *testing.T) {
 	for name, st := range queueStores(t) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
 			m, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "user-1", Lane: LaneSteer, Content: "s"})
 			if err != nil {
 				t.Fatal(err)
@@ -117,6 +125,7 @@ func TestEnqueueRefusesPastTheLimit(t *testing.T) {
 	for name, st := range queueStores(t) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
 			for i := 0; i < MaxQueuedPerConversation; i++ {
 				if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Content: "m"}); err != nil {
 					t.Fatal(err)
@@ -133,6 +142,7 @@ func TestTheNextPopSkipsAHeldSteerButItsOutcomePopsItByID(t *testing.T) {
 	for name, st := range queueStores(t) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
 			held, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Lane: LaneSteer, Content: "held"})
 			if err != nil {
 				t.Fatal(err)
@@ -181,6 +191,7 @@ func TestARestoredMessageWaitsInItsOriginalPlace(t *testing.T) {
 	for name, st := range queueStores(t) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
 			for _, c := range []string{"q1", "q2"} {
 				if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Content: c}); err != nil {
 					t.Fatal(err)
@@ -196,6 +207,60 @@ func TestARestoredMessageWaitsInItsOriginalPlace(t *testing.T) {
 			items, err := st.ListQueued(ctx, "conv-1")
 			if err != nil || len(items) != 2 || items[0].Content != "q1" || items[0].ID != first.ID {
 				t.Fatalf("queue after restore = %+v, %v, want q1 back at the head with its id", items, err)
+			}
+		})
+	}
+}
+
+func TestARestoredMessageStaysAheadOfOneSentWhileItWasDispatching(t *testing.T) {
+	for name, st := range queueStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
+			if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Content: "q1"}); err != nil {
+				t.Fatal(err)
+			}
+			first, _, err := st.PopQueued(ctx, "conv-1", "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Content: "q2"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RestoreQueued(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			items, err := st.ListQueued(ctx, "conv-1")
+			if err != nil || len(items) != 2 || items[0].Content != "q1" || items[0].Seq == items[1].Seq {
+				t.Fatalf("queue = %+v, %v, want q1 first with its own seq after the queue emptied during its dispatch", items, err)
+			}
+		})
+	}
+}
+
+func TestADeletedChatTakesNoWaitingMessages(t *testing.T) {
+	for name, st := range queueStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			seedQueueConversation(t, st, "conv-1")
+			if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "user-1", Content: "m"}); err != nil {
+				t.Fatal(err)
+			}
+			popped, _, err := st.PopQueued(ctx, "conv-1", "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := st.SoftDelete(ctx, "conv-1", "user-1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RestoreQueued(ctx, popped); !errors.Is(err, ErrQueueConversationGone) {
+				t.Fatalf("restore err = %v, want ErrQueueConversationGone so a failed dispatch leaves nothing in a deleted chat", err)
+			}
+			if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "user-1", Content: "late"}); !errors.Is(err, ErrQueueConversationGone) {
+				t.Fatalf("enqueue err = %v, want ErrQueueConversationGone", err)
+			}
+			if items, _ := st.ListQueued(ctx, "conv-1"); len(items) != 0 {
+				t.Fatalf("queue = %d items, want none", len(items))
 			}
 		})
 	}
