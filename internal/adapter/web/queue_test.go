@@ -433,3 +433,136 @@ func TestAMessageQueuedAsTheTurnEndsIsNeverStranded(t *testing.T) {
 		}
 	}
 }
+
+func (q *queueChat) queuedID(content string) string {
+	q.t.Helper()
+	for _, m := range q.queued() {
+		if m.Content == content {
+			return m.ID
+		}
+	}
+	q.t.Fatalf("no waiting message %q", content)
+	return ""
+}
+
+func (q *queueChat) route(handler func(http.ResponseWriter, *http.Request), method, id, suffix, body string) *httptest.ResponseRecorder {
+	q.t.Helper()
+	req := httptest.NewRequest(method, "/api/conversations/conv-1/queue/"+id+suffix, strings.NewReader(body))
+	req.Header.Set("X-User-ID", "user-1")
+	req.SetPathValue("id", "conv-1")
+	req.SetPathValue("itemId", id)
+	w := httptest.NewRecorder()
+	handler(w, req)
+	return w
+}
+
+func TestReplacingAWaitingMessageChangesWhatRunsButNotAHeldSteer(t *testing.T) {
+	q := newQueueChat(t, &pb.AgentConfig{SupportsSteering: true})
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	mustStatus(t, q.send("draft", sendModeQueue), http.StatusAccepted)
+	mustStatus(t, q.send("steered", sendModeSteer), http.StatusAccepted)
+
+	mustStatus(t, q.route(q.h.HandleUpdateQueued, http.MethodPut, q.queuedID("draft"), "", `{"content":"final"}`), http.StatusNoContent)
+	mustStatus(t, q.route(q.h.HandleUpdateQueued, http.MethodPut, q.queuedID("steered"), "", `{"content":"x"}`), http.StatusConflict)
+
+	q.reply(pb.ContentChunk_END, "")
+	if got := q.contents(); !equalStrings(got, []string{"q1", "final"}) {
+		t.Fatalf("forwarded = %v, want the replaced text to run and the held steer to wait for its outcome", got)
+	}
+}
+
+func TestRunningAWaitingMessageNowFromAPausedQueueStartsItsTurn(t *testing.T) {
+	q := newQueueChat(t, nil)
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	mustStatus(t, q.send("later", sendModeQueue), http.StatusAccepted)
+	cancel := httptest.NewRequest(http.MethodPost, "/api/conversations/conv-1/cancel", nil)
+	cancel.Header.Set("X-User-ID", "user-1")
+	cancel.SetPathValue("id", "conv-1")
+	q.h.HandleCancel(httptest.NewRecorder(), cancel)
+
+	mustStatus(t, q.route(q.h.HandleInterruptQueued, http.MethodPost, q.queuedID("later"), "/interrupt", ""), http.StatusAccepted)
+
+	if got := q.contents(); !equalStrings(got, []string{"q1", "later"}) {
+		t.Fatalf("forwarded = %v, want the message run at once", got)
+	}
+	if paused, err := q.st.QueuePaused(t.Context(), "conv-1"); err != nil || paused {
+		t.Fatalf("paused = %v (err %v), want running a message by hand to resume the queue", paused, err)
+	}
+}
+
+func TestAnInterruptReturnsHeldSteersToWaitingAndIgnoresTheirLateOutcome(t *testing.T) {
+	q := newQueueChat(t, &pb.AgentConfig{SupportsSteering: true})
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	q.reply(pb.ContentChunk_DELTA, "partial")
+	w := q.send("held", sendModeSteer)
+	mustStatus(t, w, http.StatusAccepted)
+	var held queuedSendResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &held)
+
+	mustStatus(t, q.send("now", sendModeInterrupt), http.StatusAccepted)
+	q.reply(pb.ContentChunk_START, "")
+
+	items := q.queued()
+	if len(items) != 1 || items[0].ID != held.QueueItemID || items[0].Forwarded {
+		t.Fatalf("queue = %+v, want the held steer back to waiting once its turn was halted", items)
+	}
+	if err := q.a.HandleAgentResponse(t.Context(), &pb.AgentResponse{
+		ConversationId: "conv-1",
+		Payload:        &pb.AgentResponse_SteerOutcome{SteerOutcome: &pb.SteerOutcome{MessageId: held.QueueItemID, Delivered: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.thread(); !equalStrings(got, []string{"user:q1", "assistant:partial", "user:now"}) {
+		t.Fatalf("thread = %v, want the old turn's late outcome kept out of the interrupt turn", got)
+	}
+	if n := len(q.queued()); n != 1 {
+		t.Fatalf("%d waiting, want the steer still waiting to run next", n)
+	}
+}
+
+func TestAFailedDispatchPutsTheMessageBackAndPausesTheQueue(t *testing.T) {
+	q := newQueueChat(t, nil)
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	if _, err := q.st.Enqueue(t.Context(), chatstore.QueuedMessage{
+		ConversationID: "conv-1", UserID: "user-1", Lane: chatstore.LaneQueue,
+		Content: "with a file", AttachmentsJSON: `[{"key":"deleted-since"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	q.reply(pb.ContentChunk_END, "")
+
+	if got := q.contents(); !equalStrings(got, []string{"q1"}) {
+		t.Fatalf("forwarded = %v, want the failing message held back", got)
+	}
+	if items := q.queued(); len(items) != 1 || items[0].Content != "with a file" {
+		t.Fatalf("queue = %+v, want the message restored instead of lost", items)
+	}
+	if paused, err := q.st.QueuePaused(t.Context(), "conv-1"); err != nil || !paused {
+		t.Fatalf("paused = %v (err %v), want the failure to pause the queue", paused, err)
+	}
+	names := strings.Join(eventNames(q.events()), ",")
+	if !strings.Contains(names, EventFinish) {
+		t.Fatalf("events = %v, want the turn finished when nothing started after it", names)
+	}
+}
+
+func TestABareClaimAtTheEndOfATurnDoesNotHoldBackItsFinish(t *testing.T) {
+	q := newQueueChat(t, nil)
+	if !q.h.turns.claim("conv-1") {
+		t.Fatal("claim")
+	}
+	if q.a.startNextQueued(t.Context(), "conv-1") {
+		t.Fatal("a claim that never starts a turn withheld the finish, so the client would stay streaming")
+	}
+	q.h.turns.release("conv-1")
+
+	mustStatus(t, q.send("q1", ""), http.StatusOK)
+	q.reply(pb.ContentChunk_START, "")
+	if !q.a.startNextQueued(t.Context(), "conv-1") {
+		t.Fatal("a started turn did not withhold the finish")
+	}
+}

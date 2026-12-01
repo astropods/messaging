@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/astropods/messaging/internal/authz"
@@ -151,23 +153,44 @@ func (h *Handlers) resolveQueuedAttachments(ctx context.Context, in []sendAttach
 	return out, nil
 }
 
+type dispatch int
+
+const (
+	dispatchNone dispatch = iota
+	dispatchStarted
+	// dispatchBusy: another dispatch already started this conversation's next turn.
+	dispatchBusy
+)
+
+func (h *Handlers) queueLock(conversationID string) *sync.Mutex {
+	f := fnv.New32a()
+	_, _ = f.Write([]byte(conversationID))
+	return &h.queueLocks[f.Sum32()%uint32(len(h.queueLocks))]
+}
+
 // An empty id takes the next message and honors a pause; a named id runs that message regardless.
-func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id string) bool {
+func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id string) dispatch {
 	if !h.queueSupported() {
-		return false
+		return dispatchNone
 	}
-	h.queueMu.Lock()
+	// Held until the turn starts, so a racing dispatch sees either no turn or a started one.
+	mu := h.queueLock(conversationID)
+	mu.Lock()
+	defer mu.Unlock()
 	if !h.turns.claim(conversationID) {
-		h.queueMu.Unlock()
-		return false
+		if h.turns.hasStartedTurn(conversationID) {
+			return dispatchBusy
+		}
+		return dispatchNone
 	}
-	release := func() { h.turns.release(conversationID) }
+	defer h.turns.release(conversationID)
+	if owned, err := h.clusterClaim(ctx, conversationID); err != nil || !owned {
+		return dispatchNone
+	}
 	if id == "" {
 		paused, err := h.chatStore.QueuePaused(ctx, conversationID)
 		if err != nil || paused {
-			release()
-			h.queueMu.Unlock()
-			return false
+			return dispatchNone
 		}
 	}
 	item, ok, err := h.chatStore.PopQueued(ctx, conversationID, id, false)
@@ -175,12 +198,8 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 		slog.Error("[Web] chat pop queued failed", "conversation", conversationID, "err", err)
 	}
 	if err != nil || !ok {
-		release()
-		h.queueMu.Unlock()
-		return false
+		return dispatchNone
 	}
-	h.queueMu.Unlock()
-	defer release()
 
 	var sender queuedSender
 	_ = json.Unmarshal([]byte(item.SenderJSON), &sender)
@@ -192,7 +211,7 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 	if !h.stillAuthorized(ctx, session.UserID) {
 		h.broadcastQueue(ctx, conversationID)
 		h.sendErrorEvent(conversationID, "QUEUED_MESSAGE_REFUSED", "You no longer have access to this agent, so a waiting message was not sent.")
-		return false
+		return dispatchNone
 	}
 
 	req := SendMessageRequest{Content: item.Content, Model: item.Model}
@@ -203,15 +222,21 @@ func (h *Handlers) startNextQueued(ctx context.Context, conversationID, id strin
 		req.Model = ""
 	}
 	_, fail := h.startUserTurn(ctx, conversationID, session, req, "", "", true)
-	h.broadcastQueue(ctx, conversationID)
 	if fail != nil {
+		if !fail.persisted {
+			if err := h.chatStore.RestoreQueued(ctx, item); err != nil {
+				slog.Error("[Web] chat restore queued failed", "conversation", conversationID, "err", err)
+			}
+		}
+		h.pauseQueue(ctx, conversationID)
 		if fail.notice != "" {
-			h.pauseQueue(ctx, conversationID)
 			h.sendErrorEvent(conversationID, "QUEUED_MESSAGE_FAILED", "A waiting message could not be sent: "+fail.notice)
 		}
-		return false
+		h.broadcastQueue(ctx, conversationID)
+		return dispatchNone
 	}
-	return true
+	h.broadcastQueue(ctx, conversationID)
+	return dispatchStarted
 }
 
 func (h *Handlers) stillAuthorized(ctx context.Context, userID string) bool {
@@ -228,10 +253,13 @@ func (h *Handlers) stillAuthorized(ctx context.Context, userID string) bool {
 
 func (h *Handlers) interruptWith(ctx context.Context, conversationID, id string, user *pb.User) {
 	if owner := h.remoteOwner(ctx, conversationID); owner != "" {
-		// The owner drains the steer lane when its turn ends.
+		// The message waits in place: the owner runs it when its turn ends.
 		return
 	}
 	h.haltTurn(ctx, conversationID, user)
+	if err := h.chatStore.ClearForwarded(ctx, conversationID); err != nil {
+		slog.Error("[Web] chat clear forwarded failed", "conversation", conversationID, "err", err)
+	}
 	h.startNextQueued(context.WithoutCancel(ctx), conversationID, id)
 }
 
@@ -239,11 +267,14 @@ func (h *Handlers) forwardSteer(ctx context.Context, conversationID string, item
 	if h.feedbackHandler == nil {
 		return false
 	}
-	if err := h.chatStore.SetQueuedForwarded(ctx, conversationID, item.ID, true); err != nil {
+	marked, err := h.chatStore.SetQueuedForwarded(ctx, conversationID, item.ID, true)
+	if err != nil {
 		slog.Error("[Web] chat mark steer forwarded failed", "conversation", conversationID, "err", err)
+	}
+	if !marked {
 		return false
 	}
-	err := h.feedbackHandler(ctx, &pb.PlatformFeedback{
+	err = h.feedbackHandler(ctx, &pb.PlatformFeedback{
 		ConversationId: conversationID,
 		Timestamp:      timestamppb.Now(),
 		Feedback: &pb.PlatformFeedback_Steer{
@@ -253,7 +284,7 @@ func (h *Handlers) forwardSteer(ctx context.Context, conversationID string, item
 	})
 	if err != nil {
 		slog.Warn("[Web] steer not delivered to agent", "conversation", conversationID, "err", err)
-		_ = h.chatStore.SetQueuedForwarded(ctx, conversationID, item.ID, false)
+		_, _ = h.chatStore.SetQueuedForwarded(ctx, conversationID, item.ID, false)
 		return false
 	}
 	return true
@@ -265,8 +296,13 @@ func (h *Handlers) applySteerOutcome(ctx context.Context, conversationID string,
 		return
 	}
 	if !outcome.GetDelivered() {
-		_ = h.chatStore.SetQueuedForwarded(ctx, conversationID, outcome.GetMessageId(), false)
-		h.broadcastQueue(ctx, conversationID)
+		if changed, _ := h.chatStore.SetQueuedForwarded(ctx, conversationID, outcome.GetMessageId(), false); changed {
+			h.broadcastQueue(ctx, conversationID)
+		}
+		return
+	}
+	// An outcome for a steer no longer held belongs to a turn that was stopped or replaced.
+	if held, ok, err := h.chatStore.GetQueued(ctx, conversationID, outcome.GetMessageId()); err != nil || !ok || !held.Forwarded {
 		return
 	}
 	item, ok, err := h.chatStore.PopQueued(ctx, conversationID, outcome.GetMessageId(), false)

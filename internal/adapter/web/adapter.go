@@ -357,12 +357,9 @@ func (a *WebAdapter) startPendingRespond(ctx context.Context, conversationID str
 	return true
 }
 
-// startNextQueued also reports true when another path already started the next turn, whose finish the caller must withhold.
+// startNextQueued also reports true when another dispatch already started the next turn, whose finish the caller must withhold.
 func (a *WebAdapter) startNextQueued(ctx context.Context, conversationID string) bool {
-	if a.handlers.startNextQueued(ctx, conversationID, "") {
-		return true
-	}
-	return a.turns != nil && a.turns.isStreaming(conversationID)
+	return a.handlers.startNextQueued(ctx, conversationID, "") != dispatchNone
 }
 
 // failTurn abnormally terminates an in-flight turn: finalize the store row (so it

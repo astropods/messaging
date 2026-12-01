@@ -50,8 +50,8 @@ type Handlers struct {
 	freshSubscribeSettle time.Duration
 	interactions         store.InteractionStore // shared with WebAdapter
 	rooms                *roomChats
-	// queueMu orders dispatch's claim-then-pop against enqueue's insert-then-claim, so no message is stranded as a turn ends.
-	queueMu sync.Mutex
+	// queueLocks order a conversation's dispatch against its enqueue-then-recheck, so no message is stranded as a turn ends.
+	queueLocks [64]sync.Mutex
 }
 
 // NewHandlers creates a new Handlers instance
@@ -291,7 +291,17 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer h.turns.release(conversationID)
-		if !h.claimClusterTurn(r.Context(), w, conversationID) {
+		owned, err := h.clusterClaim(r.Context(), conversationID)
+		if err != nil {
+			http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !owned {
+			if h.queueable(req, roomID) {
+				h.handleQueuedSend(w, r, session, conversationID, req)
+				return
+			}
+			writeTurnInProgress(w)
 			return
 		}
 	}
@@ -313,6 +323,8 @@ type sendFailure struct {
 	write func(http.ResponseWriter)
 	// notice is what a queued dispatch broadcasts instead; empty when the failure broadcast its own error.
 	notice string
+	// persisted: the user row was saved before the failure, so a queued dispatch must not restore the message.
+	persisted bool
 }
 
 func httpFailure(status int, message string) *sendFailure {
@@ -523,19 +535,19 @@ func (h *Handlers) startUserTurn(ctx context.Context, conversationID string, ses
 			h.sendErrorEvent(conversationID, "AGENT_UNAVAILABLE", "The agent is not available right now. You can try sending again.")
 			return SendMessageResponse{}, &sendFailure{write: func(w http.ResponseWriter) {
 				http.Error(w, "agent unavailable", http.StatusFailedDependency)
-			}}
+			}, persisted: true}
 		}
 		// A refused invocation is the deployment's fault; details stay in the log.
 		if unreachable {
 			h.sendErrorEvent(conversationID, "AGENT_UNREACHABLE", "The agent runtime did not accept the request. Check that the agent is running and serving its runtime contract.")
 			return SendMessageResponse{}, &sendFailure{write: func(w http.ResponseWriter) {
 				http.Error(w, "agent runtime unreachable", http.StatusFailedDependency)
-			}}
+			}, persisted: true}
 		}
 		h.sendErrorEvent(conversationID, "INTERNAL_ERROR", "Failed to process message")
 		return SendMessageResponse{}, &sendFailure{write: func(w http.ResponseWriter) {
 			http.Error(w, "Failed to process message", http.StatusInternalServerError)
-		}}
+		}, persisted: true}
 	}
 
 	return SendMessageResponse{

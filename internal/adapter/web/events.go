@@ -79,7 +79,6 @@ type InjectedMessageData struct {
 	Attachments []chatAttachment `json:"attachments,omitempty"`
 }
 
-// NewInjectedMessageEvent creates an injected-message SSE event; the id matches the persisted row so a reload reconciles to the same message.
 // NewInjectedUserEvent is an injected user row that carries the message's attachments.
 func NewInjectedUserEvent(messageID, content string, attachments []chatAttachment, timestamp string) SSEEvent {
 	data := InjectedMessageData{
@@ -98,6 +97,7 @@ func NewInjectedUserEvent(messageID, content string, attachments []chatAttachmen
 	return SSEEvent{Event: EventInjected, ID: messageID, Data: string(jsonData)}
 }
 
+// NewInjectedMessageEvent creates an injected-message SSE event; the id matches the persisted row so a reload reconciles to the same message.
 func NewInjectedMessageEvent(messageID, role, content, timestamp string) SSEEvent {
 	data := InjectedMessageData{
 		Type:      "injected",

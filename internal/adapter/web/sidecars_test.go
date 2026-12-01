@@ -579,3 +579,71 @@ func TestStreamOnTheOtherSidecarStaysOpenAfterTheOwnersTurnEnds(t *testing.T) {
 		t.Fatalf("connections after the turn ended = %d, want 1: a finished turn keeps the stream for the next one", n)
 	}
 }
+
+func (s *sidecar) sendWithMode(t *testing.T, conversationID, content, mode string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/conversations/"+conversationID+"/messages",
+		strings.NewReader(`{"content":`+strconvQuote(content)+`,"mode":`+strconvQuote(mode)+`}`))
+	req.Header.Set("X-User-ID", sidecarUser)
+	req.SetPathValue("id", conversationID)
+	w := httptest.NewRecorder()
+	s.a.handlers.HandleSendMessage(w, req)
+	return w
+}
+
+func (s *sidecar) sentContents() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.sent))
+	for _, m := range s.sent {
+		out = append(out, m.Content)
+	}
+	return out
+}
+
+func TestAQueuedSendOnTheOtherSidecarRunsAfterTheOwnersTurn(t *testing.T) {
+	a, b := newSidecarPair(t)
+	seedConversation(t, a, "conv")
+	if w := a.send(t, "conv", "first"); w.Code != http.StatusOK {
+		t.Fatalf("send on pod-a = %d %s", w.Code, w.Body.String())
+	}
+	a.agentSays(t, "conv", pb.ContentChunk_START, "")
+
+	if w := b.sendWithMode(t, "conv", "second", sendModeQueue); w.Code != http.StatusAccepted {
+		t.Fatalf("queued send on pod-b = %d %s, want 202", w.Code, w.Body.String())
+	}
+	items, err := b.st.ListQueued(t.Context(), "conv")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("queue = %d items, %v, want the send waiting", len(items), err)
+	}
+	if got := b.sentContents(); len(got) != 0 {
+		t.Fatalf("pod-b forwarded %v during pod-a's turn", got)
+	}
+	mustStatusCode(t, b.interrupt(t, "conv", items[0].ID), http.StatusAccepted)
+	if got := b.sentContents(); len(got) != 0 {
+		t.Fatalf("pod-b started %v as a second turn while pod-a owns the conversation", got)
+	}
+
+	a.agentSays(t, "conv", pb.ContentChunk_END, "done")
+	if got := a.sentContents(); len(got) != 2 || got[1] != "second" {
+		t.Fatalf("pod-a forwarded %v, want the waiting message to run after its turn", got)
+	}
+}
+
+func (s *sidecar) interrupt(t *testing.T, conversationID, itemID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/conversations/"+conversationID+"/queue/"+itemID+"/interrupt", nil)
+	req.Header.Set("X-User-ID", sidecarUser)
+	req.SetPathValue("id", conversationID)
+	req.SetPathValue("itemId", itemID)
+	w := httptest.NewRecorder()
+	s.a.handlers.HandleInterruptQueued(w, req)
+	return w
+}
+
+func mustStatusCode(t *testing.T, w *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if w.Code != want {
+		t.Fatalf("status = %d, want %d, body %s", w.Code, want, w.Body.String())
+	}
+}
