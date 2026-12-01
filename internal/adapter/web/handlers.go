@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/astropods/messaging/internal/adapter"
@@ -49,6 +50,8 @@ type Handlers struct {
 	freshSubscribeSettle time.Duration
 	interactions         store.InteractionStore // shared with WebAdapter
 	rooms                *roomChats
+	// queueLocks order a conversation's dispatch against its enqueue-then-recheck, so no message is stranded as a turn ends.
+	queueLocks [64]sync.Mutex
 }
 
 // NewHandlers creates a new Handlers instance
@@ -165,6 +168,8 @@ type SendMessageRequest struct {
 	ParentID string `json:"parent_id,omitempty"`
 	// Model must be one of the agent's AgentConfig.models; unset leaves the choice to the agent.
 	Model string `json:"model,omitempty"`
+	// Mode is "steer", "queue", or "interrupt"; unset, a send during a turn gets 409.
+	Mode string `json:"mode,omitempty"`
 }
 
 // sendAttachmentInput is a client-declared attachment reference on a send. Only
@@ -268,36 +273,101 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validSendMode(req.Mode) {
+		http.Error(w, "Invalid mode", http.StatusBadRequest)
+		return
+	}
+
+	roomID := r.Header.Get(HeaderRoomID)
+
 	// One turn at a time, paused-on-interaction included; interaction responses forward directly, not through here.
 	if h.turns != nil {
 		if !h.turns.claim(conversationID) {
+			if h.queueable(req, roomID) {
+				h.handleQueuedSend(w, r, session, conversationID, req)
+				return
+			}
+			writeTurnInProgress(w)
+			return
+		}
+		owned, err := h.clusterClaim(r.Context(), conversationID)
+		if err != nil || !owned {
+			// Released first: a held local claim would make the other sidecar's turn look like this one's.
+			h.turns.release(conversationID)
+		}
+		if err != nil {
+			http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !owned {
+			if h.queueable(req, roomID) {
+				h.handleQueuedSend(w, r, session, conversationID, req)
+				return
+			}
 			writeTurnInProgress(w)
 			return
 		}
 		defer h.turns.release(conversationID)
-		if !h.claimClusterTurn(r.Context(), w, conversationID) {
-			return
-		}
 	}
 
-	roomID := r.Header.Get(HeaderRoomID)
+	resp, fail := h.startUserTurn(ctx, conversationID, session, req, roomID, r.Header.Get(HeaderRoomGrant), false)
+	if fail != nil {
+		if h.turns != nil && !h.turns.hasStartedTurn(conversationID) {
+			// This claim started nothing, and it may have turned away a queued send's recheck.
+			h.turns.release(conversationID)
+			h.startNextQueued(context.WithoutCancel(ctx), conversationID, "")
+		}
+		fail.write(w)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		slog.Error(fmt.Sprintf("[Web] Encode error on send message: %v", err))
+	}
+	slog.Debug(fmt.Sprintf("[Web] Message sent: id=%q, conversation=%q, user=%q", resp.MessageID, conversationID, session.UserID)) //nolint:gosec // G706 false positive: %q escapes control characters
+}
+
+type sendFailure struct {
+	write func(http.ResponseWriter)
+	// notice is what a queued dispatch broadcasts instead; empty when the failure broadcast its own error.
+	notice string
+	// persisted: the user row was saved before the failure, so a queued dispatch must not restore the message.
+	persisted bool
+}
+
+func httpFailure(status int, message string) *sendFailure {
+	return &sendFailure{
+		write:  func(w http.ResponseWriter) { http.Error(w, message, status) },
+		notice: message,
+	}
+}
+
+func jsonFailure(status int, code, description string) *sendFailure {
+	return &sendFailure{
+		write: func(w http.ResponseWriter) {
+			writeJSON(w, status, map[string]string{"error": code, "error_description": description})
+		},
+		notice: description,
+	}
+}
+
+// The caller holds the turn claim. injectUser broadcasts the user row, for a turn the client did not send.
+func (h *Handlers) startUserTurn(ctx context.Context, conversationID string, session *Session, req SendMessageRequest, roomID, roomGrant string, injectUser bool) (SendMessageResponse, *sendFailure) {
 	bound, exists, err := h.boundRoom(ctx, conversationID)
 	if err != nil {
 		slog.Error("[Web] chat read room binding failed", "err", err)
-		http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
-		return
+		return SendMessageResponse{}, httpFailure(http.StatusServiceUnavailable, "chat temporarily unavailable")
 	}
 	if exists && bound != roomID {
-		writeRoomMismatch(w)
-		return
+		return SendMessageResponse{}, &sendFailure{write: writeRoomMismatch, notice: "This conversation belongs to a different room."}
 	}
 
 	// Bound the attachment count so a single send can't fan out into thousands
 	// of metadata reads + an oversized message/DB row (the proxy body cap alone
 	// would still allow that many keys).
 	if len(req.Attachments) > maxAttachmentsPerMessage {
-		http.Error(w, "too many attachments", http.StatusRequestEntityTooLarge)
-		return
+		return SendMessageResponse{}, httpFailure(http.StatusRequestEntityTooLarge, "too many attachments")
 	}
 
 	// Resolve declared attachments to authoritative metadata from the file store,
@@ -311,8 +381,7 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 	for _, in := range req.Attachments {
 		att, ok := resolveAttachment(ctx, h.fileStore, in.Key, session.UserID)
 		if !ok {
-			http.Error(w, "unknown attachment", http.StatusBadRequest)
-			return
+			return SendMessageResponse{}, httpFailure(http.StatusBadRequest, "unknown attachment")
 		}
 		attachments = append(attachments, att)
 		file := toProtoAttachment(att)
@@ -355,8 +424,7 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	if h.msgHandler == nil {
 		slog.Warn("[Web] No message handler registered")
-		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
-		return
+		return SendMessageResponse{}, httpFailure(http.StatusServiceUnavailable, "Service unavailable")
 	}
 
 	// Persist the user turn BEFORE forwarding: HandleAgentResponse runs on another
@@ -372,19 +440,16 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 			// Couldn't verify ownership (transient store error) — fail closed with
 			// a retryable 503, not an authz denial.
 			slog.Error("[Web] chat ensure conversation failed", "err", err)
-			http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
-			return
+			return SendMessageResponse{}, httpFailure(http.StatusServiceUnavailable, "chat temporarily unavailable")
 		}
 		if !owned {
 			// Missing or foreign conversation: 404 (not 403) to avoid leaking existence.
-			http.Error(w, "conversation not found", http.StatusNotFound)
-			return
+			return SendMessageResponse{}, httpFailure(http.StatusNotFound, "conversation not found")
 		}
 		if !exists && roomID != "" {
 			if err := h.bindRoom(ctx, conversationID, session.UserID, roomID); err != nil {
 				slog.Error("[Web] chat bind room failed", "err", err)
-				http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
-				return
+				return SendMessageResponse{}, httpFailure(http.StatusServiceUnavailable, "chat temporarily unavailable")
 			}
 		}
 		// A failed user-turn write must not run the agent (would persist an
@@ -397,37 +462,33 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			if errors.Is(err, chatstore.ErrInvalidEdit) {
-				writeInvalidEdit(w)
-				return
+				return SendMessageResponse{}, &sendFailure{write: writeInvalidEdit, notice: "That message can't be edited."}
 			}
 			if errors.Is(err, chatstore.ErrStaleBranch) {
-				writeJSON(w, http.StatusConflict, map[string]string{
-					"error":             "stale_branch",
-					"error_description": "the conversation changed since it was loaded; reload it and send again",
-				})
-				return
+				return SendMessageResponse{}, jsonFailure(http.StatusConflict, "stale_branch",
+					"the conversation changed since it was loaded; reload it and send again")
 			}
 			// The message cap is terminal, not transient — return 409 with a
 			// machine-readable code so the client keys on it (not the bare status).
 			if errors.Is(err, chatstore.ErrMessageLimitReached) {
 				slog.Warn("[Web] chat conversation at message limit", "conversation", conversationID)
-				writeJSON(w, http.StatusConflict, map[string]string{
-					"error":             "message_limit_reached",
-					"error_description": "conversation message limit reached; start a new chat",
-				})
-				return
+				return SendMessageResponse{}, jsonFailure(http.StatusConflict, "message_limit_reached",
+					"conversation message limit reached; start a new chat")
 			}
 			slog.Error("[Web] chat persist user message failed", "err", err)
-			http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
-			return
+			return SendMessageResponse{}, httpFailure(http.StatusServiceUnavailable, "chat temporarily unavailable")
 		}
 		if turn.History != nil {
 			msg.History = protoHistory(turn.History)
 		}
+		h.resumeQueue(ctx, conversationID)
+		if injectUser {
+			h.connManager.Broadcast(conversationID, NewInjectedUserEvent(turn.ID, req.Content, attachments, now.UTC().Format(time.RFC3339)))
+		}
 	}
 
 	if roomID != "" {
-		h.rooms.set(conversationID, roomID, r.Header.Get(HeaderRoomGrant), time.Now())
+		h.rooms.set(conversationID, roomID, roomGrant, time.Now())
 	}
 
 	// Before the forward: a synchronous transport routes the reply into the thread store before msgHandler returns.
@@ -478,32 +539,30 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 				slog.Error("[Web] chat finalize on forward failure failed", "conversation", conversationID, "err", ferr)
 			}
 		}
+		defer h.pauseQueue(ctx, conversationID)
 		if noAgent {
 			h.sendErrorEvent(conversationID, "AGENT_UNAVAILABLE", "The agent is not available right now. You can try sending again.")
-			http.Error(w, "agent unavailable", http.StatusFailedDependency)
-			return
+			return SendMessageResponse{}, &sendFailure{write: func(w http.ResponseWriter) {
+				http.Error(w, "agent unavailable", http.StatusFailedDependency)
+			}, persisted: true}
 		}
 		// A refused invocation is the deployment's fault; details stay in the log.
 		if unreachable {
 			h.sendErrorEvent(conversationID, "AGENT_UNREACHABLE", "The agent runtime did not accept the request. Check that the agent is running and serving its runtime contract.")
-			http.Error(w, "agent runtime unreachable", http.StatusFailedDependency)
-			return
+			return SendMessageResponse{}, &sendFailure{write: func(w http.ResponseWriter) {
+				http.Error(w, "agent runtime unreachable", http.StatusFailedDependency)
+			}, persisted: true}
 		}
 		h.sendErrorEvent(conversationID, "INTERNAL_ERROR", "Failed to process message")
-		http.Error(w, "Failed to process message", http.StatusInternalServerError)
-		return
+		return SendMessageResponse{}, &sendFailure{write: func(w http.ResponseWriter) {
+			http.Error(w, "Failed to process message", http.StatusInternalServerError)
+		}, persisted: true}
 	}
 
-	resp := SendMessageResponse{
+	return SendMessageResponse{
 		MessageID: messageID,
 		Timestamp: now.UTC().Format(time.RFC3339),
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(resp); err != nil {
-		slog.Error(fmt.Sprintf("[Web] Encode error on send message: %v", err))
-	}
-	slog.Debug(fmt.Sprintf("[Web] Message sent: id=%q, conversation=%q, user=%q", messageID, conversationID, session.UserID)) //nolint:gosec // G706 false positive: %q escapes control characters
+	}, nil
 }
 
 // HandleCancel handles POST /api/conversations/{id}/cancel — the chat
@@ -567,6 +626,16 @@ func (h *Handlers) HandleCancel(w http.ResponseWriter, r *http.Request) {
 
 // stopTurn stops the conversation's turn in this sidecar, which must own it or have no live owner.
 func (h *Handlers) stopTurn(ctx context.Context, conversationID string, user *pb.User) {
+	h.haltTurn(ctx, conversationID, user)
+	// End any live SSE turn: emit finish, then close the conversation's SSE
+	// connections so the client turn ends promptly instead of lingering.
+	h.connManager.Broadcast(conversationID, NewFinishEvent(""))
+	h.pauseQueue(ctx, conversationID)
+	h.connManager.CloseConversation(conversationID)
+}
+
+// haltTurn leaves the SSE stream open, for a turn that replaces the stopped one.
+func (h *Handlers) haltTurn(ctx context.Context, conversationID string, user *pb.User) {
 	// Mark the turn stopped and capture the partial the client has seen so far.
 	partial := ""
 	if h.turns != nil {
@@ -581,11 +650,6 @@ func (h *Handlers) stopTurn(ctx context.Context, conversationID string, user *pb
 			slog.Error("[Web] chat finalize stopped failed", "conversation", conversationID, "err", err)
 		}
 	}
-
-	// End any live SSE turn: emit finish, then close the conversation's SSE
-	// connections so the client turn ends promptly instead of lingering.
-	h.connManager.Broadcast(conversationID, NewFinishEvent(""))
-	h.connManager.CloseConversation(conversationID)
 
 	// Best-effort: signal the agent to stop generating. Honored by SDKs/agents
 	// that consume StreamControl; ignored otherwise (their output is dropped).
@@ -1008,6 +1072,10 @@ func (h *Handlers) HandleAgentConfig(w http.ResponseWriter, r *http.Request) {
 		Files  bool     `json:"files"`
 		Edit   bool     `json:"edit"`
 		Models []string `json:"models,omitempty"`
+		// Queue: a send during a turn may set a mode instead of getting 409.
+		Queue bool `json:"queue"`
+		// SteerInTurn: a steer joins the running turn instead of waiting for it to end.
+		SteerInTurn bool `json:"steer_in_turn"`
 	}
 	type agentConfigResp struct {
 		SystemPrompt string           `json:"systemPrompt"`
@@ -1043,9 +1111,11 @@ func (h *Handlers) HandleAgentConfig(w http.ResponseWriter, r *http.Request) {
 		SystemPrompt: config.SystemPrompt,
 		Tools:        tools,
 		Capabilities: capabilitiesResp{
-			Files:  h.fileStore != nil && config.GetSupportsFiles(),
-			Edit:   h.editsSupported(),
-			Models: config.GetModels(),
+			Files:       h.fileStore != nil && config.GetSupportsFiles(),
+			Edit:        h.editsSupported(),
+			Models:      config.GetModels(),
+			Queue:       h.queueSupported(),
+			SteerInTurn: h.queueSupported() && config.GetSupportsSteering(),
 		},
 	}
 

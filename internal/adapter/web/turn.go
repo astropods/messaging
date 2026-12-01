@@ -298,6 +298,14 @@ func (t *turnTracker) isStreaming(conversationID string) bool {
 	return (st != nil && !st.userStopped) || t.claimed[conversationID]
 }
 
+// hasStartedTurn is isStreaming without bare claims, which can end without starting a turn.
+func (t *turnTracker) hasStartedTurn(conversationID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.turns[conversationID]
+	return st != nil && !st.userStopped
+}
+
 // stop marks the in-flight turn on conversationID stopped and returns the partial
 // text buffered so far (what the user saw), for persistence.
 func (t *turnTracker) stop(conversationID string) string {

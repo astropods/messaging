@@ -202,6 +202,9 @@ func (a *WebAdapter) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/conversations", a.handlers.HandleCreateConversation)
 	mux.HandleFunc("POST /api/conversations/{id}/messages", a.handlers.HandleSendMessage)
 	mux.HandleFunc("POST /api/conversations/{id}/cancel", a.handlers.HandleCancel)
+	mux.HandleFunc("DELETE /api/conversations/{id}/queue/{itemId}", a.handlers.HandleDeleteQueued)
+	mux.HandleFunc("PUT /api/conversations/{id}/queue/{itemId}", a.handlers.HandleUpdateQueued)
+	mux.HandleFunc("POST /api/conversations/{id}/queue/{itemId}/interrupt", a.handlers.HandleInterruptQueued)
 	mux.HandleFunc("GET /api/conversations/{id}/stream", a.handlers.HandleStream)
 	mux.HandleFunc("GET /api/conversations/{id}/history", a.handlers.HandleHistory)
 	mux.HandleFunc("GET /api/agent/config", a.handlers.HandleAgentConfig)
@@ -354,6 +357,11 @@ func (a *WebAdapter) startPendingRespond(ctx context.Context, conversationID str
 	return true
 }
 
+// startNextQueued also reports true when another dispatch already started the next turn, whose finish the caller must withhold.
+func (a *WebAdapter) startNextQueued(ctx context.Context, conversationID string) bool {
+	return a.handlers.startNextQueued(ctx, conversationID, "") != dispatchNone
+}
+
 // failTurn abnormally terminates an in-flight turn: finalize the store row (so it
 // stops deriving assistant_streaming), broadcast a retryable error, and close the
 // conversation's SSE connections. failActive claims the turn atomically, so this
@@ -384,6 +392,7 @@ func (a *WebAdapter) failTurn(ctx context.Context, conversationID, message strin
 	}
 	if a.connManager != nil {
 		a.connManager.Broadcast(conversationID, NewErrorEventFromMessage("AGENT_UNAVAILABLE", message, true))
+		a.handlers.pauseQueue(ctx, conversationID)
 		a.connManager.CloseConversation(conversationID)
 	}
 }
@@ -483,13 +492,13 @@ func (a *WebAdapter) HandleAgentResponse(ctx context.Context, response *pb.Agent
 			}
 		}
 
-		// On END, deliver a queued respond (its follow-up keeps the stream open) or finish the turn.
 		if payload.Content.Type == pb.ContentChunk_END {
 			var pending *pendingRespond
 			if a.turns != nil {
 				pending = a.turns.endTurn(conversationID)
 			}
-			if !a.startPendingRespond(ctx, conversationID, pending) {
+			a.handlers.returnHeldSteers(ctx, conversationID)
+			if !a.startPendingRespond(ctx, conversationID, pending) && !a.startNextQueued(ctx, conversationID) {
 				a.connManager.Broadcast(conversationID, NewFinishEvent(response.ResponseId))
 			}
 		}
@@ -533,7 +542,15 @@ func (a *WebAdapter) HandleAgentResponse(ctx context.Context, response *pb.Agent
 		}
 		if !a.startPendingRespond(ctx, conversationID, pending) {
 			a.connManager.Broadcast(conversationID, NewErrorEvent(payload.Error))
+			a.handlers.pauseQueue(ctx, conversationID)
 		}
+
+	case *pb.AgentResponse_SteerOutcome:
+		// The stop already returned this turn's steers to waiting.
+		if a.turns != nil && a.turns.isStopped(conversationID) {
+			return nil
+		}
+		a.handlers.applySteerOutcome(ctx, conversationID, payload.SteerOutcome)
 
 	case *pb.AgentResponse_Renderable:
 		// Drop a stopped turn's straggler Renderable like its content — don't persist

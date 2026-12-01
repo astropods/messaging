@@ -521,14 +521,23 @@ func (h *Handlers) watchRemote(ctx context.Context, conversationID, owner string
 	}
 }
 
-// claimClusterTurn takes the turn across sidecars, writing the refusal when another sidecar holds it.
-func (h *Handlers) claimClusterTurn(ctx context.Context, w http.ResponseWriter, conversationID string) bool {
+// clusterClaim takes the turn across sidecars and reports false when another sidecar holds it.
+func (h *Handlers) clusterClaim(ctx context.Context, conversationID string) (bool, error) {
 	if h.cluster == nil {
-		return true
+		return true, nil
 	}
 	ok, err := h.chatStore.ClaimTurnOwner(ctx, conversationID, h.cluster.Pod())
 	if err != nil {
 		slog.Error("web cluster: claim turn owner failed", "conversation_id", conversationID, "error", err)
+		return false, err
+	}
+	return ok, nil
+}
+
+// claimClusterTurn takes the turn across sidecars, writing the refusal when another sidecar holds it.
+func (h *Handlers) claimClusterTurn(ctx context.Context, w http.ResponseWriter, conversationID string) bool {
+	ok, err := h.clusterClaim(ctx, conversationID)
+	if err != nil {
 		http.Error(w, "chat temporarily unavailable", http.StatusServiceUnavailable)
 		return false
 	}

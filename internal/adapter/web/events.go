@@ -71,11 +71,30 @@ type ChunkEventData struct {
 
 // InjectedMessageData is a server-injected thread row the client didn't send — a resolved-interaction note (role "note", a grey line) or a "write your own reply" (role "user", a bubble) — and the boundary that starts the continuation's own bubble.
 type InjectedMessageData struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	Role      string `json:"role"`
-	Content   string `json:"content"`
-	Timestamp string `json:"timestamp"`
+	Type        string           `json:"type"`
+	ID          string           `json:"id"`
+	Role        string           `json:"role"`
+	Content     string           `json:"content"`
+	Timestamp   string           `json:"timestamp"`
+	Attachments []chatAttachment `json:"attachments,omitempty"`
+}
+
+// NewInjectedUserEvent is an injected user row that carries the message's attachments.
+func NewInjectedUserEvent(messageID, content string, attachments []chatAttachment, timestamp string) SSEEvent {
+	data := InjectedMessageData{
+		Type:        "injected",
+		ID:          messageID,
+		Role:        "user",
+		Content:     content,
+		Attachments: attachments,
+		Timestamp:   timestamp,
+	}
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		slog.Error("[SSE] marshal injected user event failed", "err", err)
+		return SSEEvent{Event: EventInjected, Data: "{}"}
+	}
+	return SSEEvent{Event: EventInjected, ID: messageID, Data: string(jsonData)}
 }
 
 // NewInjectedMessageEvent creates an injected-message SSE event; the id matches the persisted row so a reload reconciles to the same message.
