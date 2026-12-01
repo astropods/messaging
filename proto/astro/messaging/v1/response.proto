@@ -32,7 +32,15 @@ message AgentResponse {
     AudioChunk audio_chunk = 12;          // Audio data (server → agent)
     PlatformFeedback feedback = 13;       // Incoming platform feedback (server → agent)
     Renderable renderable = 14;           // Structured content to render (agent → platform)
+    SteerOutcome steer_outcome = 16;      // Whether a SteerMessage joined the running turn (agent → platform)
   }
+}
+
+// The agent's answer to a SteerMessage. Undelivered messages run as the next turn.
+message SteerOutcome {
+  string message_id = 1;                  // Matches SteerMessage.message_id
+  bool delivered = 2;                     // Added to the running turn before a model call
+  string reason = 3;                      // Why it was not delivered, for example "finished" (optional)
 }
 
 // AI status indicators (loading states, typing)

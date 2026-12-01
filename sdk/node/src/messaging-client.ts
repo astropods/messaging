@@ -138,6 +138,21 @@ export interface AgentResponse {
   audioChunk?: AudioChunk;
   feedback?: PlatformFeedback;
   renderable?: Renderable;
+  steerOutcome?: SteerOutcome;
+}
+
+/** Whether a SteerMessage joined the running turn (agent → platform). */
+export interface SteerOutcome {
+  messageId: string;
+  delivered: boolean;
+  /** Why it was not delivered, for example "finished". */
+  reason?: string;
+}
+
+/** A user message for the agent's running turn (platform → agent). */
+export interface SteerMessage {
+  messageId: string;
+  content: string;
 }
 
 /**
@@ -242,6 +257,7 @@ export interface PlatformFeedback {
   reaction?: MessageReaction;
   text?: TextFeedback;
   renderableResponse?: RenderableResponse;
+  steer?: SteerMessage;
   // Other oneof variants on the wire (stream_control, prompt_selection,
   // button_click, message_edit, message_delete). Present so the dispatch
   // code can detect kind, but intentionally untyped — consume via
@@ -406,6 +422,8 @@ export interface AgentConfig {
   skills?: AgentSkill[];
   /** Set true when the agent replaces its stored history with `Message.history`; enables message editing. */
   supportsHistory?: boolean;
+  /** Set true when the agent answers PlatformFeedback.steer with AgentResponse.steerOutcome. */
+  supportsSteering?: boolean;
   /** Models a chat user can pick from, the first being the agent's default. Two or more show a picker. */
   models?: string[];
 }

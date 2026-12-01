@@ -498,6 +498,8 @@ func feedbackKind(fb *pb.PlatformFeedback) string {
 		return "text"
 	case *pb.PlatformFeedback_StreamControl:
 		return "stream_control"
+	case *pb.PlatformFeedback_Steer:
+		return "steer"
 	default:
 		return "unknown"
 	}
@@ -696,6 +698,8 @@ func agentResponseType(r *pb.AgentResponse) string {
 		return "audio_chunk"
 	case *pb.AgentResponse_Feedback:
 		return "feedback"
+	case *pb.AgentResponse_SteerOutcome:
+		return "steer_outcome"
 	default:
 		return "unknown"
 	}
