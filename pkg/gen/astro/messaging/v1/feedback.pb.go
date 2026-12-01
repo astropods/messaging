@@ -774,9 +774,8 @@ func (x *TextFeedback) GetPrompt() string {
 	return ""
 }
 
-// A user message for the agent's running turn. The agent adds it before its next
-// model call and answers with SteerOutcome. Sent only to agents whose AgentConfig
-// sets supports_steering.
+// A user message for the turn running when the sidecar sends it, added before the
+// agent's next model call. Sent only to agents that set AgentConfig.supports_steering.
 type SteerMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	MessageId     string                 `protobuf:"bytes,1,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
