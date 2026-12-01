@@ -137,29 +137,33 @@ func (s *Store) PopQueued(ctx context.Context, conversationID, id string, steerO
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	query := `SELECT ` + queuedColumns + ` FROM queued_messages WHERE conversation_id = ?`
+	filter := ` WHERE conversation_id = ?`
 	args := []any{conversationID}
 	if id != "" {
-		query += ` AND id = ?`
+		filter += ` AND id = ?`
 		args = append(args, id)
 	} else {
 		// A forwarded steer is the agent's until its outcome pops it by id.
-		query += ` AND forwarded = 0`
+		filter += ` AND forwarded = 0`
 	}
 	if steerOnly {
-		query += ` AND lane = 'steer'`
+		filter += ` AND lane = 'steer'`
 	}
-	query += ` ` + queuedOrder + ` LIMIT 1`
-	m, err := scanQueued(tx.QueryRowContext(ctx, query, args...))
+	var pick string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM queued_messages`+filter+` `+queuedOrder+` LIMIT 1`, args...).Scan(&pick)
 	if errors.Is(err, sql.ErrNoRows) {
 		return QueuedMessage{}, false, nil
 	}
 	if err != nil {
-		return QueuedMessage{}, false, err
+		return QueuedMessage{}, false, fmt.Errorf("chatstore pop queued pick: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM queued_messages WHERE conversation_id = ? AND id = ?`, conversationID, m.ID,
-	); err != nil {
+	// Remove, update and forward take no conversation lock, so the delete re-applies the filter and returns the row as deleted.
+	m, err := scanQueued(tx.QueryRowContext(ctx,
+		`DELETE FROM queued_messages`+filter+` AND id = ? RETURNING `+queuedColumns, append(args, pick)...))
+	if errors.Is(err, sql.ErrNoRows) {
+		return QueuedMessage{}, false, nil
+	}
+	if err != nil {
 		return QueuedMessage{}, false, fmt.Errorf("chatstore pop queued delete: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -256,7 +260,7 @@ func (s *Store) SetQueuedForwarded(ctx context.Context, conversationID, id strin
 		from, to = 1, 0
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE queued_messages SET forwarded = ? WHERE conversation_id = ? AND id = ? AND forwarded = ?`, to, conversationID, id, from,
+		`UPDATE queued_messages SET forwarded = ? WHERE conversation_id = ? AND id = ? AND forwarded = ? AND lane = 'steer'`, to, conversationID, id, from,
 	)
 	if err != nil {
 		return false, fmt.Errorf("chatstore set queued forwarded: %w", err)
