@@ -10,11 +10,11 @@ A `queued_messages` table holds each waiting message with its lane, a per-conver
 
 | Rule | How the store enforces it |
 |---|---|
-| Steers run before queued messages | Two lanes. `ListQueued` and `PopQueued` order by lane (`steer` first), then by sequence number. |
+| Steers run before queued messages | Two lanes. `ListQueued` and `PopQueued` order by lane (`steer` first), then by sequence number, then id. The sequence is time-based and above every waiting row, so a message restored after a failed dispatch still sorts ahead of one sent during that dispatch. |
 | Bounded per conversation | `Enqueue` refuses past `MaxQueuedPerConversation` (10) with `ErrQueueFull`. The count and the insert run in one conversation-locked transaction. |
 | One dispatch per message | `PopQueued` reads and deletes the row in one conversation-locked transaction, so two sidecars cannot both take it. A pop for the next message skips forwarded steers, which only their own outcome takes, by id. `RestoreQueued` puts a popped message back in its place when its dispatch fails. |
 | No edits to a message the agent holds | `forwarded` marks a steer the agent holds in its running turn. `RemoveQueued` and `UpdateQueued` change a row only when it is the caller's and not forwarded, in one statement, and return `ErrQueuedForwarded` for a held one. `SetQueuedForwarded` reports whether it changed the row, so a caller forwards a steer only once. `ClearForwarded` returns every forwarded row to waiting after a stop. |
-| Nothing left in a deleted chat | `SoftDelete` drops the conversation's waiting messages in its transaction. |
+| Nothing left in a deleted chat | `SoftDelete` drops the conversation's waiting messages in its transaction. `Enqueue` and `RestoreQueued` check under the same conversation lock that the chat exists and is not deleted, and return `ErrQueueConversationGone` otherwise. A restore skips the limit, since the message held its place before the pop. |
 
 SQLite gets the table at startup and the column through `ensureColumn`. Postgres gets both in schema version 3. The tests run against both stores (`internal/store/chatstore/queue_test.go`; Postgres when `CHAT_TEST_DATABASE_URL` is set).
 

@@ -23,6 +23,8 @@ const MaxQueuedPerConversation = 10
 
 var (
 	ErrQueueFull = errors.New("conversation queue full")
+	// ErrQueueConversationGone refuses a waiting message for a conversation that is missing or deleted.
+	ErrQueueConversationGone = errors.New("queued message conversation is gone")
 	// ErrQueuedForwarded refuses a change to a steer the agent may already hold.
 	ErrQueuedForwarded = errors.New("queued message already forwarded to the agent")
 )
@@ -46,7 +48,7 @@ type QueuedMessage struct {
 
 const queuedColumns = `id, conversation_id, user_id, lane, seq, content, attachments, model, sender, forwarded, created_at`
 
-const queuedOrder = `ORDER BY CASE lane WHEN 'steer' THEN 0 ELSE 1 END, seq`
+const queuedOrder = `ORDER BY CASE lane WHEN 'steer' THEN 0 ELSE 1 END, seq, id`
 
 // Enqueue appends a waiting message, refusing past MaxQueuedPerConversation.
 func (s *Store) Enqueue(ctx context.Context, m QueuedMessage) (QueuedMessage, error) {
@@ -56,6 +58,9 @@ func (s *Store) Enqueue(ctx context.Context, m QueuedMessage) (QueuedMessage, er
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	if err := conversationLive(ctx, tx, m.ConversationID); err != nil {
+		return QueuedMessage{}, err
+	}
 	var count int
 	var maxSeq int64
 	if err := tx.QueryRowContext(ctx,
@@ -69,8 +74,9 @@ func (s *Store) Enqueue(ctx context.Context, m QueuedMessage) (QueuedMessage, er
 	}
 
 	m.ID = uuid.NewString()
-	m.Seq = maxSeq + 1
 	m.CreatedAt = time.Now()
+	// Time-based, so a popped message restored later still sorts before anything sent after it.
+	m.Seq = max(maxSeq+1, m.CreatedAt.UnixMicro())
 	m.Forwarded = false
 	if m.Lane != LaneSteer {
 		m.Lane = LaneQueue
@@ -206,13 +212,39 @@ func (s *Store) queuedRefusal(ctx context.Context, conversationID, userID, id st
 }
 
 // RestoreQueued puts a popped message back in its place, waiting, after its dispatch failed.
+// It skips the limit, since the message held its place before the pop.
 func (s *Store) RestoreQueued(ctx context.Context, m QueuedMessage) error {
-	if _, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.beginConversation(ctx, m.ConversationID)
+	if err != nil {
+		return fmt.Errorf("chatstore restore queued begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := conversationLive(ctx, tx, m.ConversationID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO queued_messages (`+queuedColumns+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
 		m.ID, m.ConversationID, m.UserID, string(m.Lane), m.Seq, m.Content, m.AttachmentsJSON, m.Model, m.SenderJSON, m.CreatedAt.UnixMilli(),
 	); err != nil {
 		return fmt.Errorf("chatstore restore queued: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("chatstore restore queued commit: %w", err)
+	}
+	return nil
+}
+
+func conversationLive(ctx context.Context, tx *txn, conversationID string) error {
+	var deletedAt sql.NullInt64
+	err := tx.QueryRowContext(ctx,
+		`SELECT deleted_at FROM conversations WHERE conversation_id = ?`, conversationID,
+	).Scan(&deletedAt)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && deletedAt.Valid) {
+		return ErrQueueConversationGone
+	}
+	if err != nil {
+		return fmt.Errorf("chatstore queued conversation lookup: %w", err)
 	}
 	return nil
 }
