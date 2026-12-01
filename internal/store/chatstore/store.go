@@ -462,6 +462,10 @@ func (s *Store) SoftDelete(ctx context.Context, conversationID, userID string) (
 	}
 	_ = rows.Close()
 
+	if _, err := tx.ExecContext(ctx, `DELETE FROM queued_messages WHERE conversation_id = ?`, conversationID); err != nil {
+		return nil, false, fmt.Errorf("chatstore soft delete queued: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, false, fmt.Errorf("chatstore soft delete commit: %w", err)
 	}
