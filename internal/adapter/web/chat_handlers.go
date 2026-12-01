@@ -62,6 +62,8 @@ type getChatConversationResponse struct {
 	HasMore             bool                   `json:"has_more,omitempty"`
 	OldestSeq           int                    `json:"oldest_seq,omitempty"`
 	PendingInteractions []InteractionEventData `json:"pending_interactions,omitempty"`
+	QueuedMessages      []queuedMessageData    `json:"queued_messages,omitempty"`
+	QueuePaused         bool                   `json:"queue_paused,omitempty"`
 }
 
 type setChatTitleInput struct {
@@ -189,8 +191,11 @@ func (h *Handlers) writeChatConversation(w http.ResponseWriter, r *http.Request,
 	// Pending interactions are newest-state; only the newest page carries them
 	// (a backscroll page has no reason to re-surface an open form).
 	pending := []InteractionEventData(nil)
+	var queued []queuedMessageData
+	queuePaused := false
 	if beforeSeq == 0 {
 		pending = h.pendingInteractions(r.Context(), conversationID)
+		queued, queuePaused = h.queueState(r.Context(), conversationID)
 	}
 	writeJSON(w, http.StatusOK, getChatConversationResponse{
 		ConversationID:      conversationID,
@@ -203,6 +208,8 @@ func (h *Handlers) writeChatConversation(w http.ResponseWriter, r *http.Request,
 		HasMore:             hasMore,
 		OldestSeq:           oldestSeq,
 		PendingInteractions: pending,
+		QueuedMessages:      queued,
+		QueuePaused:         queuePaused,
 	})
 }
 

@@ -12,6 +12,7 @@ Go messaging service that connects AI agents to messaging platforms via gRPC bid
 - **Storage** — Redis or in-memory conversation store
 - **Chat persistence** — deployment web-chat history in a deployment-local SQLite store, durable on the agent's shared disk (see `CHAT_DB_PATH`), or in Postgres shared by several sidecars (see `CHAT_DATABASE_URL`)
 - **Message edits**: an edited web-chat message starts a new branch of the conversation; agents that set `supports_history` receive the branch as `Message.history`
+- **Queue and steer**: a web-chat send during a reply can steer it, queue behind it, or interrupt it (`mode` on the send); agents that set `supports_steering` receive a steer inside the running turn as `PlatformFeedback.steer`
 - **Model switching**: an agent that declares `AgentConfig.models` gets a model picker in web chat; a send names one of those models and the agent receives it as `Message.model`
 - **Multi-arch Docker image** — `linux/amd64` and `linux/arm64`
 
