@@ -66,8 +66,14 @@ func TestAForwardedSteerCannotBeRemovedOrChanged(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.SetQueuedForwarded(ctx, "conv-1", m.ID, true); err != nil {
-				t.Fatal(err)
+			if ok, err := st.SetQueuedForwarded(ctx, "conv-1", m.ID, true); err != nil || !ok {
+				t.Fatalf("forward = %v, %v, want marked", ok, err)
+			}
+			if ok, _ := st.SetQueuedForwarded(ctx, "conv-1", m.ID, true); ok {
+				t.Fatal("forwarding a held steer again reported a change, so a caller could forward it twice")
+			}
+			if removed, err := st.RemoveQueued(ctx, "conv-1", "user-2", m.ID); err != nil || removed {
+				t.Fatalf("another user's remove = %v, %v, want not removed and no error", removed, err)
 			}
 			if _, err := st.RemoveQueued(ctx, "conv-1", "user-1", m.ID); !errors.Is(err, ErrQueuedForwarded) {
 				t.Fatalf("remove err = %v, want ErrQueuedForwarded", err)
@@ -97,11 +103,11 @@ func TestTheQueuePauseIsKeptPerConversation(t *testing.T) {
 			if err := st.SetQueuePaused(ctx, "conv-1", true); err != nil {
 				t.Fatal(err)
 			}
-			if p, _ := st.QueuePaused(ctx, "conv-1"); !p {
-				t.Fatal("conv-1 not paused")
+			if p, err := st.QueuePaused(ctx, "conv-1"); err != nil || !p {
+				t.Fatalf("conv-1 paused = %v, %v, want paused", p, err)
 			}
-			if p, _ := st.QueuePaused(ctx, "conv-2"); p {
-				t.Fatal("conv-2 paused by conv-1's stop")
+			if p, err := st.QueuePaused(ctx, "conv-2"); err != nil || p {
+				t.Fatalf("conv-2 paused = %v, %v, want not paused by conv-1's stop", p, err)
 			}
 		})
 	}
@@ -118,6 +124,78 @@ func TestEnqueueRefusesPastTheLimit(t *testing.T) {
 			}
 			if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Content: "m"}); !errors.Is(err, ErrQueueFull) {
 				t.Fatalf("err = %v, want ErrQueueFull", err)
+			}
+		})
+	}
+}
+
+func TestTheNextPopSkipsAHeldSteerButItsOutcomePopsItByID(t *testing.T) {
+	for name, st := range queueStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			held, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Lane: LaneSteer, Content: "held"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Lane: LaneSteer, Content: "next"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.SetQueuedForwarded(ctx, "conv-1", held.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			m, ok, err := st.PopQueued(ctx, "conv-1", "", true)
+			if err != nil || !ok || m.Content != "next" {
+				t.Fatalf("next pop = %q, %v, %v, want the waiting steer, not the one the agent holds", m.Content, ok, err)
+			}
+			if _, ok, _ := st.PopQueued(ctx, "conv-1", "", false); ok {
+				t.Fatal("next pop took the held steer, so it would run twice")
+			}
+			if m, ok, err := st.PopQueued(ctx, "conv-1", held.ID, false); err != nil || !ok || m.ID != held.ID {
+				t.Fatalf("pop by id = %v, %v, want the held steer for its delivered outcome", ok, err)
+			}
+		})
+	}
+}
+
+func TestDeletingAConversationDropsItsQueue(t *testing.T) {
+	for name, st := range queueStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			if _, err := st.EnsureForSend(ctx, "conv-1", "user-1", "t"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "user-1", Content: "m"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, deleted, err := st.SoftDelete(ctx, "conv-1", "user-1"); err != nil || !deleted {
+				t.Fatalf("soft delete = %v, %v", deleted, err)
+			}
+			if items, err := st.ListQueued(ctx, "conv-1"); err != nil || len(items) != 0 {
+				t.Fatalf("queue after delete = %d items, %v, want none to dispatch into a deleted chat", len(items), err)
+			}
+		})
+	}
+}
+
+func TestARestoredMessageWaitsInItsOriginalPlace(t *testing.T) {
+	for name, st := range queueStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			for _, c := range []string{"q1", "q2"} {
+				if _, err := st.Enqueue(ctx, QueuedMessage{ConversationID: "conv-1", UserID: "u", Content: c}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first, _, err := st.PopQueued(ctx, "conv-1", "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RestoreQueued(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			items, err := st.ListQueued(ctx, "conv-1")
+			if err != nil || len(items) != 2 || items[0].Content != "q1" || items[0].ID != first.ID {
+				t.Fatalf("queue after restore = %+v, %v, want q1 back at the head with its id", items, err)
 			}
 		})
 	}

@@ -123,7 +123,7 @@ func (s *Store) GetQueued(ctx context.Context, conversationID, id string) (Queue
 	return m, true, nil
 }
 
-// PopQueued takes the message id, or the next in dispatch order when id is empty; steerOnly skips the queue lane.
+// PopQueued takes the message id, or the next waiting one in dispatch order when id is empty; steerOnly skips the queue lane.
 func (s *Store) PopQueued(ctx context.Context, conversationID, id string, steerOnly bool) (QueuedMessage, bool, error) {
 	tx, err := s.db.beginConversation(ctx, conversationID)
 	if err != nil {
@@ -136,6 +136,9 @@ func (s *Store) PopQueued(ctx context.Context, conversationID, id string, steerO
 	if id != "" {
 		query += ` AND id = ?`
 		args = append(args, id)
+	} else {
+		// A forwarded steer is the agent's until its outcome pops it by id.
+		query += ` AND forwarded = 0`
 	}
 	if steerOnly {
 		query += ` AND lane = 'steer'`
@@ -161,56 +164,73 @@ func (s *Store) PopQueued(ctx context.Context, conversationID, id string, steerO
 
 // RemoveQueued reports false when the message is gone, and ErrQueuedForwarded while the agent holds it.
 func (s *Store) RemoveQueued(ctx context.Context, conversationID, userID, id string) (bool, error) {
-	m, ok, err := s.GetQueued(ctx, conversationID, id)
-	if err != nil || !ok || m.UserID != userID {
-		return false, err
-	}
-	if m.Forwarded {
-		return false, ErrQueuedForwarded
-	}
 	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM queued_messages WHERE conversation_id = ? AND id = ? AND forwarded = 0`, conversationID, id,
+		`DELETE FROM queued_messages WHERE conversation_id = ? AND id = ? AND user_id = ? AND forwarded = 0`,
+		conversationID, id, userID,
 	)
 	if err != nil {
 		return false, fmt.Errorf("chatstore remove queued: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	return false, s.queuedRefusal(ctx, conversationID, userID, id)
 }
 
 // UpdateQueued replaces the owner's waiting message, with the same results as RemoveQueued.
 func (s *Store) UpdateQueued(ctx context.Context, conversationID, userID, id, content, attachmentsJSON, model string) (bool, error) {
-	m, ok, err := s.GetQueued(ctx, conversationID, id)
-	if err != nil || !ok || m.UserID != userID {
-		return false, err
-	}
-	if m.Forwarded {
-		return false, ErrQueuedForwarded
-	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE queued_messages SET content = ?, attachments = ?, model = ?
-		WHERE conversation_id = ? AND id = ? AND forwarded = 0`,
-		content, attachmentsJSON, model, conversationID, id,
+		WHERE conversation_id = ? AND id = ? AND user_id = ? AND forwarded = 0`,
+		content, attachmentsJSON, model, conversationID, id, userID,
 	)
 	if err != nil {
 		return false, fmt.Errorf("chatstore update queued: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	return false, s.queuedRefusal(ctx, conversationID, userID, id)
 }
 
-// SetQueuedForwarded marks or clears an in-turn steer the agent holds.
-func (s *Store) SetQueuedForwarded(ctx context.Context, conversationID, id string, forwarded bool) error {
-	v := 0
-	if forwarded {
-		v = 1
+// queuedRefusal tells a held steer (ErrQueuedForwarded) from a message that is gone or another user's (nil).
+func (s *Store) queuedRefusal(ctx context.Context, conversationID, userID, id string) error {
+	m, ok, err := s.GetQueued(ctx, conversationID, id)
+	if err != nil {
+		return err
 	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE queued_messages SET forwarded = ? WHERE conversation_id = ? AND id = ?`, v, conversationID, id,
-	); err != nil {
-		return fmt.Errorf("chatstore set queued forwarded: %w", err)
+	if ok && m.UserID == userID && m.Forwarded {
+		return ErrQueuedForwarded
 	}
 	return nil
+}
+
+// RestoreQueued puts a popped message back in its place, waiting, after its dispatch failed.
+func (s *Store) RestoreQueued(ctx context.Context, m QueuedMessage) error {
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO queued_messages (`+queuedColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+		m.ID, m.ConversationID, m.UserID, string(m.Lane), m.Seq, m.Content, m.AttachmentsJSON, m.Model, m.SenderJSON, m.CreatedAt.UnixMilli(),
+	); err != nil {
+		return fmt.Errorf("chatstore restore queued: %w", err)
+	}
+	return nil
+}
+
+// SetQueuedForwarded flips an in-turn steer's hold and reports false when the message was gone or already in that state.
+func (s *Store) SetQueuedForwarded(ctx context.Context, conversationID, id string, forwarded bool) (bool, error) {
+	from, to := 0, 1
+	if !forwarded {
+		from, to = 1, 0
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE queued_messages SET forwarded = ? WHERE conversation_id = ? AND id = ? AND forwarded = ?`, to, conversationID, id, from,
+	)
+	if err != nil {
+		return false, fmt.Errorf("chatstore set queued forwarded: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // ClearForwarded returns every in-turn steer of a conversation to the waiting state.
