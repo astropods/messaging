@@ -1531,6 +1531,56 @@ func TestHandleAppMention_BlockKitMergedAndMentionsStripped(t *testing.T) {
 	}
 }
 
+// TestHandleAppMention_KeepsOtherPeoplesMentions covers a request that names
+// someone: only the bot's mention is stripped, so the agent still sees who the
+// request is about, whether the mention came from text or a rich_text block.
+func TestHandleAppMention_KeepsOtherPeoplesMentions(t *testing.T) {
+	a, handler := newTestAdapter()
+	a.botUserID = "UBOT"
+	srv := newFakeSlackServer(t, "")
+	defer srv.Close()
+	a.client = slacklib.New("xoxb-fake", slacklib.OptionAPIURL(srv.URL+"/"))
+	a.aiClient = &SlackAIClient{
+		botToken:   "xoxb-fake",
+		httpClient: srv.Client(),
+		baseURL:    srv.URL,
+	}
+
+	blocks := blocksFromJSON(t, `[
+		{"type":"rich_text","elements":[
+			{"type":"rich_text_section","elements":[
+				{"type":"user","user_id":"UBOT"},
+				{"type":"text","text":" assign #1777 to "},
+				{"type":"user","user_id":"U0ADA"}
+			]}
+		]},
+		{"type":"section","text":{"type":"mrkdwn","text":"Reported by <@U05AY1ZAJF6>"}}
+	]`)
+
+	ev := &slackevents.AppMentionEvent{
+		Channel:   "C123456",
+		User:      "U123",
+		Text:      "<@UBOT> assign #1777 to <@U0ADA>",
+		TimeStamp: "1234567890.000001",
+		Blocks:    blocks,
+	}
+
+	a.handleAppMention(t.Context(), ev, "T1")
+
+	if handler.count() != 1 {
+		t.Fatalf("expected 1 message, got %d", handler.count())
+	}
+	got := handler.last().Content
+	if strings.Contains(got, "<@UBOT>") {
+		t.Errorf("expected the bot's mention stripped, got %q", got)
+	}
+	for _, want := range []string{"assign #1777 to <@U0ADA>", "Reported by <@U05AY1ZAJF6>"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected %q to survive, got %q", want, got)
+		}
+	}
+}
+
 // TestHandleMessage_NoBlocksPreservesText guards the common case where
 // no blocks are present: behavior must match pre-renderBlocks exactly.
 func TestHandleMessage_NoBlocksPreservesText(t *testing.T) {

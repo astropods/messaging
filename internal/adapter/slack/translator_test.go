@@ -7,18 +7,24 @@ import (
 func TestStripMentions(t *testing.T) {
 	tests := []struct {
 		input    string
+		bot      string
 		expected string
 	}{
-		{"<@U123456> Hello!", "Hello!"},                          // Trims leading/trailing spaces
-		{"Hey <@U123456> how are you?", "Hey  how are you?"},     // Doesn't trim internal spaces
-		{"No mentions here", "No mentions here"},
-		{"<@U123> <@U456> Multiple mentions", "Multiple mentions"}, // Trims leading/trailing spaces
+		// Without a bot user ID every mention goes, as before.
+		{"<@U123456> Hello!", "", "Hello!"},                      // Trims leading/trailing spaces
+		{"Hey <@U123456> how are you?", "", "Hey  how are you?"}, // Doesn't trim internal spaces
+		{"No mentions here", "", "No mentions here"},
+		{"<@U123> <@U456> Multiple mentions", "", "Multiple mentions"}, // Trims leading/trailing spaces
+		// With one, only the bot's own mention goes.
+		{"<@UBOT> assign #1777 to <@U456>", "UBOT", "assign #1777 to <@U456>"},
+		{"<@U123> and <@UBOT> both", "UBOT", "<@U123> and  both"},
+		{"<@UBOT> <@UBOT> twice", "UBOT", "twice"},
 	}
 
 	for _, test := range tests {
-		result := stripMentions(test.input)
+		result := stripMentions(test.input, test.bot)
 		if result != test.expected {
-			t.Errorf("For input '%s', expected '%s', got '%s'", test.input, test.expected, result)
+			t.Errorf("For input '%s' (bot %q), expected '%s', got '%s'", test.input, test.bot, test.expected, result)
 		}
 	}
 }
