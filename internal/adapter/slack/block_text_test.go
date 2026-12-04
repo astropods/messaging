@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/slack-go/slack"
+	"github.com/slack-go/slack/slackevents"
 )
 
 // blocksFromJSON round-trips a Block Kit JSON fixture through slack.Blocks
@@ -274,5 +275,83 @@ func TestRenderMessage_ImageOnlyAttachmentSkipped(t *testing.T) {
 	atts := attachmentsFromJSON(t, `[{"image_url":"https://example.com/a.png","image_width":100}]`)
 	if got := renderMessage("look", slack.Blocks{}, atts); got != "look" {
 		t.Errorf("got %q, want %q", got, "look")
+	}
+}
+
+// A markdown table pasted into the composer: Slack keeps the typed words in
+// rich_text and `text`, and the table in its own block that `text` leaves out.
+func TestRenderBlocks_PastedTableAppendedToText(t *testing.T) {
+	blocks := blocksFromJSON(t, `[
+		{"type":"rich_text","elements":[
+			{"type":"rich_text_section","elements":[
+				{"type":"text","text":"for each of these"}
+			]}
+		]},
+		{"type":"table","rows":[
+			[
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"#","style":{"bold":true}}]}]},
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Title","style":{"bold":true}}]}]},
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Requested By","style":{"bold":true}}]}]}
+			],
+			[
+				{"type":"raw_text","text":"#1777"},
+				{"type":"raw_text","text":"Transient error | startup"},
+				{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"user","user_id":"U05AY1ZAJF6"}]}]}
+			],
+			[
+				{"type":"raw_number","value":1628},
+				null,
+				{"type":"raw_text","text":"two\nlines"}
+			]
+		]}
+	]`)
+	want := "for each of these\n\n" +
+		"| # | Title | Requested By |\n" +
+		"| --- | --- | --- |\n" +
+		"| #1777 | Transient error \\| startup | <@U05AY1ZAJF6> |\n" +
+		"| 1628 |  | two lines |"
+	if got := renderBlocks("for each of these", blocks); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestRenderBlocks_TablePadsShortRowsAndPrefersNumberText(t *testing.T) {
+	blocks := blocksFromJSON(t, `[
+		{"type":"table","rows":[
+			[{"type":"raw_text","text":"a"},{"type":"raw_text","text":"b"}],
+			[{"type":"raw_number","value":0.5,"text":"50%"}]
+		]}
+	]`)
+	want := "| a | b |\n| --- | --- |\n| 50% |  |"
+	if got := renderBlocks("", blocks); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestRenderBlocks_EmptyTableRendersNothing(t *testing.T) {
+	blocks := blocksFromJSON(t, `[{"type":"table","rows":[]}]`)
+	if got := renderBlocks("hello", blocks); got != "hello" {
+		t.Errorf("got %q, want %q", got, "hello")
+	}
+}
+
+// The app_mention event is what carries a pasted table to the adapter, so the
+// table must survive decoding the event itself, not only a blocks fixture.
+func TestRenderMessage_AppMentionCarriesPastedTable(t *testing.T) {
+	var ev slackevents.AppMentionEvent
+	raw := `{"type":"app_mention","user":"U05AY1ZAJF6","text":"<@U0BOT> for each of these",
+		"blocks":[
+			{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[
+				{"type":"user","user_id":"U0BOT"},{"type":"text","text":" for each of these"}]}]},
+			{"type":"table","rows":[
+				[{"type":"raw_text","text":"#"},{"type":"raw_text","text":"Title"}],
+				[{"type":"raw_text","text":"#1777"},{"type":"raw_text","text":"Transient error"}]]}
+		]}`
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	got := renderMessage(ev.Text, ev.Blocks, ev.Attachments)
+	if !strings.Contains(got, "| #1777 | Transient error |") {
+		t.Errorf("table missing from rendered mention:\n%s", got)
 	}
 }

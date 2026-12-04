@@ -563,6 +563,9 @@ func TestStreamOnTheOtherSidecarStaysOpenAfterTheOwnersTurnEnds(t *testing.T) {
 	}
 	a.agentSays(t, "conv", pb.ContentChunk_START, "")
 	a.agentSays(t, "conv", pb.ContentChunk_DELTA, "hello")
+	// Wait for the relayed chunk so pod-b watches the turn before it ends. A turn that ends
+	// first gets a store-derived finish on pod-b, which closes the stream this test keeps.
+	stream.waitEvent(t, "hello")
 	a.agentSays(t, "conv", pb.ContentChunk_END, "")
 	stream.waitEvent(t, "event: "+EventFinish)
 	waitUntil(t, "pod-a to release its turn", func() bool {
