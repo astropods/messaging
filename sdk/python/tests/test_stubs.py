@@ -150,3 +150,26 @@ def test_message_model_and_agent_models_roundtrip():
 
     config = config_pb2.AgentConfig(models=["claude-sonnet-4-6", "claude-opus-4-7"])
     assert list(config_pb2.AgentConfig.FromString(config.SerializeToString()).models) == ["claude-sonnet-4-6", "claude-opus-4-7"]
+
+
+def test_steer_feedback_outcome_and_config_roundtrip():
+    from astropods_messaging.astro.messaging.v1 import config_pb2
+
+    feedback = feedback_pb2.PlatformFeedback(
+        conversation_id="conv-s",
+        steer=feedback_pb2.SteerMessage(message_id="q-1", content="focus on cost"),
+    )
+    restored = feedback_pb2.PlatformFeedback.FromString(feedback.SerializeToString())
+    assert restored.WhichOneof("feedback") == "steer"
+    assert restored.steer.content == "focus on cost"
+
+    outcome = response_pb2.AgentResponse(
+        conversation_id="conv-s",
+        steer_outcome=response_pb2.SteerOutcome(message_id="q-1", delivered=False, reason="finished"),
+    )
+    restored = response_pb2.AgentResponse.FromString(outcome.SerializeToString())
+    assert restored.WhichOneof("payload") == "steer_outcome"
+    assert restored.steer_outcome.reason == "finished"
+
+    config = config_pb2.AgentConfig(supports_steering=True)
+    assert config_pb2.AgentConfig.FromString(config.SerializeToString()).supports_steering

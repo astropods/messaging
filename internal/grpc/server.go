@@ -487,9 +487,7 @@ func (s *Server) HandleIncomingFeedback(ctx context.Context, fb *pb.PlatformFeed
 	return nil
 }
 
-// feedbackKind returns a label string for the oneof variant of a PlatformFeedback.
-// Only the variants currently emitted by adapters are enumerated; everything
-// else rolls up under "unknown" until an adapter actually wires it.
+// feedbackKind labels a PlatformFeedback variant for metrics; a variant without a case counts as "unknown".
 func feedbackKind(fb *pb.PlatformFeedback) string {
 	switch fb.Feedback.(type) {
 	case *pb.PlatformFeedback_Reaction:
@@ -498,6 +496,8 @@ func feedbackKind(fb *pb.PlatformFeedback) string {
 		return "text"
 	case *pb.PlatformFeedback_StreamControl:
 		return "stream_control"
+	case *pb.PlatformFeedback_Steer:
+		return "steer"
 	default:
 		return "unknown"
 	}
@@ -696,6 +696,8 @@ func agentResponseType(r *pb.AgentResponse) string {
 		return "audio_chunk"
 	case *pb.AgentResponse_Feedback:
 		return "feedback"
+	case *pb.AgentResponse_SteerOutcome:
+		return "steer_outcome"
 	default:
 		return "unknown"
 	}

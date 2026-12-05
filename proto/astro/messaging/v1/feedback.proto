@@ -26,6 +26,7 @@ message PlatformFeedback {
     MessageDelete message_delete = 9;     // User deleted a message
     TextFeedback text = 10;               // Free-form text submitted via modal/dialog
     RenderableResponse renderable_response = 11;  // User's response to a Renderable
+    SteerMessage steer = 13;              // User message for the running turn
   }
 
   // Platform user who submitted the feedback. Same shape as Message.user
@@ -96,4 +97,11 @@ message MessageDelete {
 message TextFeedback {
   string text = 1;                        // The free-form text the user typed
   string prompt = 2;                      // Label/title shown above the textbox (optional)
+}
+
+// A user message for the turn running when the sidecar sends it, added before the
+// agent's next model call. Sent only to agents that set AgentConfig.supports_steering.
+message SteerMessage {
+  string message_id = 1;
+  string content = 2;
 }
