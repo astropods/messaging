@@ -16,6 +16,7 @@ import (
 	"github.com/astropods/messaging/internal/authz"
 	"github.com/astropods/messaging/internal/metrics"
 	"github.com/astropods/messaging/internal/store"
+	"github.com/astropods/messaging/internal/store/files"
 	pb "github.com/astropods/messaging/pkg/gen/astro/messaging/v1"
 	"github.com/google/uuid"
 	"github.com/slack-go/slack"
@@ -43,6 +44,10 @@ type SlackAdapter struct {
 	bufferMu       sync.Mutex
 	contentBuffers map[string]string
 	traceBuffers   map[string]*pb.TraceContext
+	stoppedTurns   map[string]bool
+	openSessions   map[string]struct{}
+
+	events channelQueue
 
 	// actionableReactions is the set of emoji names forwarded to the agent.
 	// Built from config at initialization; empty map means no reactions are forwarded.
@@ -51,6 +56,10 @@ type SlackAdapter struct {
 	// observeChannels is the set of channel IDs whose top-level messages are
 	// forwarded (built from config.ObserveChannelIDs at init).
 	observeChannels map[string]bool
+
+	// mentionTokens are the <@U…> tokens whose presence observes a top-level
+	// message in any channel (built from config.MentionUserIDs at init).
+	mentionTokens []string
 
 	// botUserID is the authed bot user (U…), resolved via auth.test at init when
 	// observe channels are configured. Used to drop top-level messages that
@@ -61,8 +70,16 @@ type SlackAdapter struct {
 	// observe channels.
 	msgDedup *slackMsgDedup
 
+	// cluster is nil when this sidecar runs alone.
+	cluster *clusterLink
+
 	// directory resolves user and channel ids to display names.
 	directory *slackDirectory
+
+	// nil skips every upload that is not inlined.
+	fileStore files.FileStore
+	// Zero means the default limit; see files.EffectiveLimit.
+	fileLimit int64
 }
 
 // SetAuthorizer wires the authorizer used to gate every incoming slack
@@ -74,6 +91,14 @@ func (a *SlackAdapter) SetAuthorizer(az authz.Authorizer) {
 
 func (a *SlackAdapter) SetInternalFeedbackHandler(handler adapter.InternalFeedbackHandler) {
 	a.internalFeedbackHandler = handler
+}
+
+func (a *SlackAdapter) SetFileStore(s files.FileStore) {
+	a.fileStore = s
+}
+
+func (a *SlackAdapter) SetFileLimit(limit int64) {
+	a.fileLimit = limit
 }
 
 // errAuthzDenied / errAuthzUnavailable are sentinel errors returned by
@@ -105,7 +130,9 @@ var (
 // langfuse.user.id, so unlinked Slack users land on their own
 // per-Slack-ID row in Insights instead of the generic Unattributed
 // bucket.
-func (a *SlackAdapter) dispatch(ctx context.Context, msg *pb.Message, teamID string) error {
+//
+// Files are staged after authz, so a denied user's upload never reaches the volume.
+func (a *SlackAdapter) dispatch(ctx context.Context, msg *pb.Message, teamID string, files ...stagedFiles) error {
 	// Preserve the raw Slack user ID on PlatformContext.UserId before any
 	// rewrite. canonicalUserID below may replace msg.User.Id with the Astro
 	// user ID, but consumers that need to call back into Slack (mentions, DMs,
@@ -121,10 +148,12 @@ func (a *SlackAdapter) dispatch(ctx context.Context, msg *pb.Message, teamID str
 
 	// Observe channels are passive watch channels — the user didn't address the
 	// bot, so per-user authz doesn't apply. Operators opt into this by listing
-	// the channel in observe_channel_ids. Identity rewrite is also skipped: the
+	// the channel in observe_channel_ids, or a user in mention_user_ids, which
+	// forwards as EVENT_KIND_OBSERVED. Identity rewrite is also skipped: the
 	// observed user didn't address the bot, so attribution back to them on a
 	// trace would misrepresent intent.
-	observed := msg != nil && msg.PlatformContext != nil && a.observeChannels[msg.PlatformContext.ChannelId]
+	observed := msg != nil && msg.PlatformContext != nil &&
+		(a.observeChannels[msg.PlatformContext.ChannelId] || msg.PlatformContext.EventKind == pb.PlatformContext_EVENT_KIND_OBSERVED)
 
 	if !observed && a.authz != nil && msg != nil && msg.User != nil {
 		result, err := a.authz.Authorize(ctx, authz.IdentityTypeSlack, msg.User.Id, authz.AdapterSlack, teamID)
@@ -146,6 +175,21 @@ func (a *SlackAdapter) dispatch(ctx context.Context, msg *pb.Message, teamID str
 	}
 	if a.msgHandler == nil {
 		return nil
+	}
+	if msg != nil {
+		owner := threadOwner(msg.GetConversationId())
+		for _, sf := range files {
+			staged, skips := a.fileAttachments(ctx, sf.message, owner)
+			earlier, earlierSkips := a.fileAttachments(ctx, sf.thread, owner)
+			msg.Attachments = append(msg.Attachments, append(staged, earlier...)...)
+			for _, f := range staged {
+				if img := adapter.StagedImage(f); img != nil {
+					msg.Attachments = append(msg.Attachments, img)
+				}
+			}
+			msg.Content = withSkipNotes(msg.Content, append(skips, earlierSkips...))
+		}
+		a.allowStatuses(msg.GetConversationId())
 	}
 	return a.msgHandler(ctx, msg)
 }
@@ -217,7 +261,12 @@ func (a *SlackAdapter) Initialize(ctx context.Context, config adapter.Config) er
 			a.observeChannels[id] = true
 		}
 	}
-	if len(a.observeChannels) > 0 {
+	for _, id := range config.MentionUserIDs {
+		if id != "" {
+			a.mentionTokens = append(a.mentionTokens, "<@"+id+">")
+		}
+	}
+	if len(a.observeChannels) > 0 || len(a.mentionTokens) > 0 {
 		a.msgDedup = newSlackMsgDedup(512)
 	}
 	if config.JoinObservedChannels {
@@ -233,8 +282,8 @@ func (a *SlackAdapter) Initialize(ctx context.Context, config adapter.Config) er
 		slog.Info("[Slack] resolved bot user id from auth.test", "bot_user_id", a.botUserID)
 	}
 
-	slog.Info(fmt.Sprintf("[Slack] Adapter initialized (Socket Mode: %v, observe channels: %v, actionable reactions: %v, allowed channels: %v, allowed user IDs: %v)",
-		config.SocketMode, config.ObserveChannelIDs, config.ActionableReactions, config.AllowedChannelIDs, config.AllowedUserIDs))
+	slog.Info(fmt.Sprintf("[Slack] Adapter initialized (Socket Mode: %v, observe channels: %v, mention user IDs: %v, actionable reactions: %v, allowed channels: %v, allowed user IDs: %v)",
+		config.SocketMode, config.ObserveChannelIDs, config.MentionUserIDs, config.ActionableReactions, config.AllowedChannelIDs, config.AllowedUserIDs))
 	return nil
 }
 
@@ -334,7 +383,10 @@ func (a *SlackAdapter) handleSocketEvent(ctx context.Context, evt socketmode.Eve
 		if evt.Request != nil {
 			payload = evt.Request.Payload
 		}
-		a.handleInnerEvent(ctx, eventsAPIEvent.InnerEvent, eventsAPIEvent.TeamID, payload)
+		if !a.firstDelivery(ctx, payload) {
+			return
+		}
+		a.queueInnerEvent(ctx, eventsAPIEvent, payload)
 
 	case socketmode.EventTypeInteractive:
 		// Handle block actions (feedback buttons, etc.) and view submissions
@@ -407,8 +459,14 @@ func (a *SlackAdapter) handleInnerEvent(ctx context.Context, innerEvent slackeve
 	case *slackevents.ReactionAddedEvent:
 		a.handleReactionAdded(ctx, ev, teamID)
 
+	case *slackevents.ReactionRemovedEvent:
+		a.handleReactionRemoved(ctx, ev, teamID)
+
 	case *slackevents.AssistantThreadStartedEvent:
 		a.handleAssistantThreadStarted(ctx, ev, teamID)
+
+	case *slackevents.AgentSessionStoppedEvent:
+		a.handleAgentSessionStopped(ctx, ev)
 
 	default:
 		slog.Debug(fmt.Sprintf("[Slack] Unhandled inner event type: %s", innerEvent.Type))
@@ -438,6 +496,16 @@ func eventAttachments(payload json.RawMessage) []slack.Attachment {
 
 // handleMessage processes message events. attachments comes from
 // eventAttachments, since the parsed event does not carry it.
+// mentionsWatchedUser reports whether text <@mentions> a user in mention_user_ids.
+func (a *SlackAdapter) mentionsWatchedUser(text string) bool {
+	for _, token := range a.mentionTokens {
+		if strings.Contains(text, token) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.MessageEvent, teamID string, attachments []slack.Attachment) {
 	// Filter out bot messages
 	if ev.BotID != "" {
@@ -445,15 +513,15 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 		return
 	}
 
-	// Filter out message subtypes we don't want to process
-	if ev.SubType != "" && ev.SubType != "thread_broadcast" {
+	// Filter out message subtypes we don't want to process. file_share carries uploads.
+	if ev.SubType != "" && ev.SubType != "thread_broadcast" && ev.SubType != "file_share" {
 		return
 	}
 
 	isDM := isDMChannel(ev.Channel)
 	isChannel := ev.Channel != "" && !isDM
 	topLevelInChannel := isChannel && ev.ThreadTimeStamp == ""
-	observe := topLevelInChannel && a.observeChannels[ev.Channel]
+	observe := topLevelInChannel && (a.observeChannels[ev.Channel] || a.mentionsWatchedUser(ev.Text))
 
 	// Slack delivers both message.channels and app_mention for a mention, inside
 	// a thread as well as at top level, and app_mention handles both.
@@ -497,7 +565,7 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 	if !a.isAllowed(ev.Channel, ev.User, isDM) {
 		slog.Debug(fmt.Sprintf("[Slack] Message from disallowed channel=%s or user=%s", ev.Channel, ev.User))
 		metrics.MessagesDropped.WithLabelValues("slack", "allowlist").Inc()
-		if !a.observeChannels[ev.Channel] {
+		if !a.observeChannels[ev.Channel] && !observe {
 			a.sendNotEnabledMessage(ctx, ev.Channel, threadID)
 		}
 		return
@@ -528,12 +596,20 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 		eventKind = pb.PlatformContext_EVENT_KIND_DM
 	}
 
+	// slack-go copies the top-level message, uploads included, into ev.Message.
+	var uploads []slack.File
+	if ev.Message != nil {
+		uploads = ev.Message.Files
+	}
+	images, rest, imageSkips := a.imageAttachments(ctx, uploads)
+
 	// Convert to pb.Message
 	msg := &pb.Message{
 		Id:             uuid.NewString(),
 		Timestamp:      timestamppb.New(parseSlackTimestamp(ev.TimeStamp)),
 		Platform:       "slack",
-		Content:        renderMessage(ev.Text, ev.Blocks, attachments),
+		Content:        withSkipNotes(renderMessage(ev.Text, ev.Blocks, attachments), imageSkips),
+		Attachments:    images,
 		ConversationId: conversationID,
 		PlatformContext: &pb.PlatformContext{
 			MessageId:    ev.TimeStamp,
@@ -550,7 +626,7 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 
 	// Call handler if registered
 	if a.msgHandler != nil {
-		if err := a.dispatch(ctx, msg, teamID); err != nil {
+		if err := a.dispatch(ctx, msg, teamID, stagedFiles{message: rest}); err != nil {
 			slog.Error(fmt.Sprintf("[Slack] Error handling message: %v", err))
 			a.sendErrorMessage(ctx, ev.Channel, threadID, err)
 		}
@@ -1112,16 +1188,23 @@ func (a *SlackAdapter) handleAppMention(ctx context.Context, ev *slackevents.App
 	// When the mention is a reply inside an existing thread, prepend the thread
 	// transcript so the agent sees the discussion it was summoned into — an
 	// @-mention event carries only the mention line, not the earlier replies.
+	var earlier []slack.File
 	if ev.ThreadTimeStamp != "" {
-		if summary := a.threadTranscript(ctx, ev.Channel, ev.ThreadTimeStamp); summary != "" {
+		var summary string
+		summary, earlier = a.threadContext(ctx, ev.Channel, ev.ThreadTimeStamp, ev.TimeStamp)
+		if summary != "" {
 			text = "[slack_thread_summary]\n" + summary + "\n\n" + text
 		}
 	}
+
+	images, rest, imageSkips := a.imageAttachments(ctx, ev.Files)
+	text = withSkipNotes(text, imageSkips)
 
 	slog.Debug(fmt.Sprintf("[Slack] Setting loading state: channel=%s, threadTS=%s", ev.Channel, threadID))
 	if err := a.aiClient.SetThreadStatus(ctx, ev.Channel, threadID, "Assistant is thinking...", "thinking_face"); err != nil {
 		slog.Error(fmt.Sprintf("[Slack] ERROR: Failed to set loading state: %v", err))
 	}
+	a.openSession(ctx, ev.Channel, threadID)
 
 	// Convert to pb.Message
 	msg := &pb.Message{
@@ -1129,7 +1212,7 @@ func (a *SlackAdapter) handleAppMention(ctx context.Context, ev *slackevents.App
 		Timestamp:      timestamppb.New(parseSlackTimestamp(ev.TimeStamp)),
 		Platform:       "slack",
 		Content:        text,
-		Attachments:    a.imageAttachments(ctx, ev.Files),
+		Attachments:    images,
 		ConversationId: conversationID,
 		PlatformContext: &pb.PlatformContext{
 			MessageId:    ev.TimeStamp,
@@ -1146,11 +1229,12 @@ func (a *SlackAdapter) handleAppMention(ctx context.Context, ev *slackevents.App
 
 	// Call handler if registered
 	if a.msgHandler != nil {
-		if err := a.dispatch(ctx, msg, teamID); err != nil {
+		if err := a.dispatch(ctx, msg, teamID, stagedFiles{message: rest, thread: earlier}); err != nil {
 			slog.Error(fmt.Sprintf("[Slack] Error handling mention: %v", err))
 			a.sendErrorMessage(ctx, ev.Channel, threadID, err)
 			// Clear loading state on error
 			_ = a.aiClient.SetThreadStatus(ctx, ev.Channel, threadID, "", "")
+			a.endSession(ctx, ev.Channel, threadID)
 		}
 	}
 }
@@ -1181,7 +1265,8 @@ func (a *SlackAdapter) handleReactionAdded(ctx context.Context, ev *slackevents.
 	// or a :ticket: on a screenshot never reaches the agent. Resolved attachments
 	// rather than raw files: non-image uploads and failed downloads leave nothing
 	// to act on, and the agent would get a bare reaction preamble.
-	attachments := a.imageAttachments(ctx, files)
+	attachments, rest, skips := a.imageAttachments(ctx, files)
+	skips = append(skips, oversizedImageSkips(rest)...)
 	if originalText == "" && len(attachments) == 0 {
 		slog.Warn(fmt.Sprintf("[Slack] Reacted message %s in %s has no text or images; dropping reaction",
 			ev.Item.Timestamp, ev.Item.Channel))
@@ -1197,8 +1282,8 @@ func (a *SlackAdapter) handleReactionAdded(ctx context.Context, ev *slackevents.
 	}
 	conversationID := fmt.Sprintf("%s-%s", ev.Item.Channel, threadID)
 
-	content := fmt.Sprintf("[reaction :%s: added by <@%s> on message]\n%s",
-		ev.Reaction, ev.User, originalText)
+	content := withSkipNotes(fmt.Sprintf("[reaction :%s: added by <@%s> on message]\n%s",
+		ev.Reaction, ev.User, originalText), skips)
 
 	// User is the reactor, as on every other event kind, so whoever wrote the
 	// reacted message travels separately. An agent acting on a reaction is
@@ -1238,6 +1323,39 @@ func (a *SlackAdapter) handleReactionAdded(ctx context.Context, ev *slackevents.
 			slog.Error(fmt.Sprintf("[Slack] Error handling reaction: %v", err))
 			a.sendErrorMessage(ctx, ev.Item.Channel, threadID, err)
 		}
+	}
+}
+
+// handleReactionRemoved forwards the removal of an actionable reaction, so an
+// agent can undo what the reaction did. The message is not fetched: the agent
+// keys on channel and message ts, and a removal needs no reply.
+func (a *SlackAdapter) handleReactionRemoved(ctx context.Context, ev *slackevents.ReactionRemovedEvent, teamID string) {
+	if !a.actionableReactions[ev.Reaction] {
+		return
+	}
+
+	metrics.SlackEvents.WithLabelValues("reaction_removed").Inc()
+
+	msg := &pb.Message{
+		Id:             uuid.NewString(),
+		Timestamp:      timestamppb.New(time.Now()),
+		Platform:       "slack",
+		Content:        fmt.Sprintf("[reaction :%s: removed by <@%s> on message]", ev.Reaction, ev.User),
+		ConversationId: fmt.Sprintf("%s-%s", ev.Item.Channel, ev.Item.Timestamp),
+		PlatformContext: &pb.PlatformContext{
+			MessageId: ev.Item.Timestamp,
+			ChannelId: ev.Item.Channel,
+			ThreadId:  ev.Item.Timestamp,
+			EventKind: pb.PlatformContext_EVENT_KIND_REACTION,
+			BotUserId: a.botUserID,
+		},
+		User: &pb.User{
+			Id: ev.User,
+		},
+	}
+
+	if err := a.dispatch(ctx, msg, teamID); err != nil {
+		slog.Error(fmt.Sprintf("[Slack] Error handling reaction removal: %v", err))
 	}
 }
 
@@ -1282,6 +1400,8 @@ func (a *SlackAdapter) sendErrorMessage(ctx context.Context, channelID, threadTS
 		content = ":lock: You're not authorized to use this app. Contact your workspace admin if you think this is a mistake."
 	case errors.Is(err, errAuthzUnavailable):
 		content = ":hourglass_flowing_sand: Couldn't verify your access right now. Please try again in a moment."
+	case errors.Is(err, adapter.ErrMessageTooLarge):
+		content = ":x: This message is too large for the agent. Try again with fewer or smaller files."
 	default:
 		content = fmt.Sprintf(":x: Error: %s", err.Error())
 	}

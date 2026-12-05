@@ -1,4 +1,4 @@
-package sqlite
+package chatstore
 
 import (
 	"context"
@@ -6,10 +6,18 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+
+	"github.com/astropods/messaging/internal/testpg"
 )
 
+// newTestStore opens SQLite, or Postgres when CHAT_TEST_DATABASE_URL is set.
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
+	if testpg.Enabled() {
+		st := openPostgresTestStore(t, newPostgresTestDatabase(t))
+		st.reapGrace = 0
+		return st
+	}
 	st, err := Open(filepath.Join(t.TempDir(), "chat.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)

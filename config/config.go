@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/astropods/messaging/internal/adapter"
+	"github.com/astropods/messaging/internal/store/files"
 )
 
 // Config holds the overall messaging service configuration
@@ -61,6 +63,8 @@ type FilesConfig struct {
 	// Backend selects the storage implementation: "fs" (default) uses Dir; "s3"
 	// is reserved for a future presigned-object implementation.
 	Backend string
+	// MaxBytes caps one file in either direction; files.NoFileLimit turns it off.
+	MaxBytes int64
 }
 
 // Agent transports select how the messaging sidecar reaches the agent. A new
@@ -119,6 +123,11 @@ type ChatConfig struct {
 	// points at a file on the agent's default persistent disk (e.g.
 	// /data/chat.db), so chat history survives pod reschedules.
 	DBPath string
+	// DatabaseURL is a Postgres URL shared by every sidecar replica. When set it
+	// wins over DBPath and STORAGE_TYPE: chat and conversation contexts both use it.
+	DatabaseURL string
+	// PodID names this sidecar to the others sharing DatabaseURL: POD_NAME, else the hostname.
+	PodID string
 }
 
 // AuthzConfig holds the configuration the messaging container uses to call
@@ -169,6 +178,9 @@ type SlackAdapterConfig struct {
 	// ObserveChannelIDs lists channel IDs where top-level (non-mention) messages
 	// are forwarded to the agent instead of being dropped.
 	ObserveChannelIDs []string `json:"observe_channel_ids,omitempty"`
+	// MentionUserIDs lists user IDs whose mention forwards a top-level message
+	// from any channel the bot is in, as if the channel were observed.
+	MentionUserIDs []string `json:"mention_user_ids,omitempty"`
 	// JoinObservedChannels makes the adapter join every public channel in
 	// ObserveChannelIDs at startup. Off by default.
 	JoinObservedChannels *bool `json:"join_observed_channels,omitempty"`
@@ -199,10 +211,10 @@ type MeshConfig struct {
 	Enabled bool
 	URL     string
 	Name    string
-	Skills  []MeshSkill
+	Jobs    []MeshJob
 }
 
-type MeshSkill struct {
+type MeshJob struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 }
@@ -290,6 +302,7 @@ func Load() (*Config, error) {
 		AllowedChannelIDs:   cfg.Slack.AdapterConfig.AllowedChannelIDs,
 		AllowedUserIDs:      cfg.Slack.AdapterConfig.AllowedUserIDs,
 		ObserveChannelIDs:   cfg.Slack.AdapterConfig.ObserveChannelIDs,
+		MentionUserIDs:      cfg.Slack.AdapterConfig.MentionUserIDs,
 		JoinObservedChannels: cfg.Slack.AdapterConfig.JoinObservedChannels != nil &&
 			*cfg.Slack.AdapterConfig.JoinObservedChannels,
 		RateLimit: adapter.RateLimitConfig{
@@ -310,7 +323,7 @@ func Load() (*Config, error) {
 		Enabled: getEnvBool("MESH_ENABLED", false),
 		URL:     getEnv("ASTRO_MESH_URL", ""),
 		Name:    getEnv("MESH_NAME", ""),
-		Skills:  getEnvMeshSkills("MESH_SKILLS"),
+		Jobs:    getEnvMeshJobs("MESH_JOBS"),
 	}
 
 	// Metrics configuration
@@ -337,15 +350,18 @@ func Load() (*Config, error) {
 	// shared persistent disk in deployed sidecars (durable across reschedules);
 	// unset locally, which disables persistence.
 	cfg.Chat = ChatConfig{
-		DBPath: getEnv("CHAT_DB_PATH", ""),
+		DBPath:      getEnv("CHAT_DB_PATH", ""),
+		DatabaseURL: os.Getenv("CHAT_DATABASE_URL"),
+		PodID:       getEnv("POD_NAME", hostname()),
 	}
 
 	// Files: astro-server points FILES_DIR at a subtree of the agent's shared
 	// persistent volume in deployed sidecars; unset locally, which disables the
 	// files API.
 	cfg.Files = FilesConfig{
-		Dir:     getEnv("FILES_DIR", ""),
-		Backend: getEnv("FILES_BACKEND", "fs"),
+		Dir:      getEnv("FILES_DIR", ""),
+		Backend:  getEnv("FILES_BACKEND", "fs"),
+		MaxBytes: filesMaxBytes(os.Getenv("FILES_MAX_MB")),
 	}
 
 	// Agent transport (opt-in). Empty AGENT_TRANSPORT keeps the default gRPC
@@ -393,17 +409,17 @@ func getEnvInt(key string, defaultValue int) int {
 	return defaultValue
 }
 
-func getEnvMeshSkills(key string) []MeshSkill {
+func getEnvMeshJobs(key string) []MeshJob {
 	value := os.Getenv(key)
 	if value == "" {
 		return nil
 	}
-	var skills []MeshSkill
-	if err := json.Unmarshal([]byte(value), &skills); err != nil {
-		slog.Warn("ignoring MESH_SKILLS that is not a JSON list of skills", "err", err)
+	var jobs []MeshJob
+	if err := json.Unmarshal([]byte(value), &jobs); err != nil {
+		slog.Warn("ignoring MESH_JOBS that is not a JSON list of jobs", "err", err)
 		return nil
 	}
-	return skills
+	return jobs
 }
 
 func getEnvList(key string, defaultValue []string) []string {
@@ -439,4 +455,28 @@ func derefBool(p *bool, fallback bool) bool {
 		return *p
 	}
 	return fallback
+}
+
+func filesMaxBytes(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return files.DefaultMaxFileBytes
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	switch {
+	case err != nil || mb < 0:
+		slog.Warn("config: FILES_MAX_MB is not a whole number of MiB, using the default", "value", raw)
+		return files.DefaultMaxFileBytes
+	case mb == 0 || mb > math.MaxInt64>>20:
+		return files.NoFileLimit
+	}
+	return mb << 20
+}
+
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return h
 }

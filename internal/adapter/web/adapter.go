@@ -13,8 +13,8 @@ import (
 	"github.com/astropods/messaging/internal/authz"
 	"github.com/astropods/messaging/internal/logctx"
 	"github.com/astropods/messaging/internal/store"
+	"github.com/astropods/messaging/internal/store/chatstore"
 	"github.com/astropods/messaging/internal/store/files"
-	"github.com/astropods/messaging/internal/store/sqlite"
 	pb "github.com/astropods/messaging/pkg/gen/astro/messaging/v1"
 )
 
@@ -40,8 +40,11 @@ type WebAdapter struct {
 	threadStore      *store.ThreadHistoryStore
 	agentConfigStore *store.AgentConfigStore
 	agentReadiness   adapter.AgentReadiness
-	chatStore        *sqlite.Store
+	chatStore        *chatstore.Store
+	cluster          Bus
+	turnsChanged     <-chan struct{}
 	fileStore        files.FileStore
+	fileLimit        int64
 	interactions     store.InteractionStore
 	server           *http.Server
 	handlers         *Handlers
@@ -168,6 +171,7 @@ func (a *WebAdapter) Start(ctx context.Context) error {
 
 	// Start connection manager heartbeat
 	a.connManager.Start(ctx)
+	go a.runCluster(ctx)
 
 	handler := a.corsMiddleware(a.routes())
 
@@ -371,7 +375,7 @@ func (a *WebAdapter) failTurn(ctx context.Context, conversationID, message strin
 	slog.Warn("[Web] finalizing in-flight turn with terminal error", "conversation", conversationID, "message", message)
 	if a.chatStore != nil {
 		if _, err := a.chatStore.FinalizeTerminal(ctx, conversationID, partial); err != nil {
-			if errors.Is(err, sqlite.ErrMessageLimitReached) {
+			if errors.Is(err, chatstore.ErrMessageLimitReached) {
 				slog.Debug("[Web] chat at message limit; stalled turn not finalized", "conversation", conversationID)
 			} else {
 				slog.Error("[Web] chat finalize stalled turn failed", "conversation", conversationID, "err", err)
@@ -425,7 +429,7 @@ func (a *WebAdapter) HandleAgentResponse(ctx context.Context, response *pb.Agent
 		// Resolve any agent-produced file attachments (present on the END chunk)
 		// to the canonical shape, attributing them to the conversation owner so
 		// per-user file access control applies to the agent's outputs too.
-		agentAttachments := resolveResponseAttachments(ctx, a.fileStore, payload.Content.Attachments, a.conversationOwner(ctx, conversationID))
+		agentAttachments := resolveResponseAttachments(ctx, a.fileStore, a.fileLimit, payload.Content.Attachments, a.conversationOwner(ctx, conversationID))
 
 		// Content chunk
 		event := NewChunkEvent(payload.Content, response.ResponseId, agentAttachments)
@@ -468,7 +472,7 @@ func (a *WebAdapter) HandleAgentResponse(ctx context.Context, response *pb.Agent
 				}
 				_, err := write(ctx, conversationID, content, marshalAttachments(agentAttachments))
 				if err != nil {
-					if errors.Is(err, sqlite.ErrMessageLimitReached) {
+					if errors.Is(err, chatstore.ErrMessageLimitReached) {
 						// Terminal per-conversation state, not a real failure — don't
 						// spam ERROR on every throttled write near the cap.
 						log.Debug("[Web] chat at message limit; assistant reply not persisted", "conversation", conversationID)
@@ -515,7 +519,7 @@ func (a *WebAdapter) HandleAgentResponse(ctx context.Context, response *pb.Agent
 				partial = a.turns.content(conversationID)
 			}
 			if _, err := a.chatStore.FinalizeTerminal(ctx, conversationID, partial); err != nil {
-				if errors.Is(err, sqlite.ErrMessageLimitReached) {
+				if errors.Is(err, chatstore.ErrMessageLimitReached) {
 					log.Debug("[Web] chat at message limit; errored turn not finalized", "conversation", conversationID)
 				} else {
 					log.Error("[Web] chat finalize errored turn failed", "conversation", conversationID, "err", err)
@@ -544,7 +548,7 @@ func (a *WebAdapter) HandleAgentResponse(ctx context.Context, response *pb.Agent
 			if a.chatStore != nil {
 				if buffered := a.turns.content(conversationID); buffered != "" {
 					if _, err := a.chatStore.UpsertAssistantProgress(ctx, conversationID, buffered, ""); err != nil {
-						if !errors.Is(err, sqlite.ErrMessageLimitReached) {
+						if !errors.Is(err, chatstore.ErrMessageLimitReached) {
 							log.Error("[Web] flush before interaction failed", "conversation", conversationID, "err", err)
 						}
 					}
@@ -580,7 +584,7 @@ func (a *WebAdapter) HydrateThread(ctx context.Context, conversationID string, t
 func (a *WebAdapter) StreamContent(ctx context.Context, conversationID string, chunks []*pb.ContentChunk) error {
 	owner := a.conversationOwner(ctx, conversationID)
 	for _, chunk := range chunks {
-		event := NewChunkEvent(chunk, "", resolveResponseAttachments(ctx, a.fileStore, chunk.Attachments, owner))
+		event := NewChunkEvent(chunk, "", resolveResponseAttachments(ctx, a.fileStore, a.fileLimit, chunk.Attachments, owner))
 		a.connManager.Broadcast(conversationID, event)
 
 		// Send finish on END
@@ -619,7 +623,7 @@ func (a *WebAdapter) SetAgentReadiness(fn adapter.AgentReadiness) {
 
 // SetChatStore wires the sidecar-local SQLite chat store. nil disables chat
 // persistence (e.g. local dev without CHAT_DB_PATH).
-func (a *WebAdapter) SetChatStore(s *sqlite.Store) {
+func (a *WebAdapter) SetChatStore(s *chatstore.Store) {
 	a.chatStore = s
 	if a.handlers != nil {
 		a.handlers.chatStore = s
@@ -632,6 +636,14 @@ func (a *WebAdapter) SetFileStore(s files.FileStore) {
 	a.fileStore = s
 	if a.handlers != nil {
 		a.handlers.fileStore = s
+	}
+}
+
+// SetFileLimit sets the per-file cap; see files.EffectiveLimit.
+func (a *WebAdapter) SetFileLimit(limit int64) {
+	a.fileLimit = limit
+	if a.handlers != nil {
+		a.handlers.fileLimit = limit
 	}
 }
 

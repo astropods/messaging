@@ -13,8 +13,8 @@ import (
 	"github.com/astropods/messaging/internal/adapter"
 	"github.com/astropods/messaging/internal/authz"
 	"github.com/astropods/messaging/internal/store"
+	"github.com/astropods/messaging/internal/store/chatstore"
 	"github.com/astropods/messaging/internal/store/files"
-	"github.com/astropods/messaging/internal/store/sqlite"
 	pb "github.com/astropods/messaging/pkg/gen/astro/messaging/v1"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -33,10 +33,15 @@ type Handlers struct {
 	agentReadiness   adapter.AgentReadiness
 	// chatStore persists the platform chat UI thread (sidebar + bodies) in
 	// the sidecar-local SQLite database on a shared persistent volume.
-	chatStore *sqlite.Store
+	chatStore *chatstore.Store
+
+	cluster      Bus
+	clusterState *clusterState
 	// fileStore backs the agent files API (upload/download) on the shared
 	// persistent volume. nil disables the feature (no FILES_DIR configured).
 	fileStore files.FileStore
+	// Zero means the default limit; see files.EffectiveLimit.
+	fileLimit int64
 	// turns tracks per-conversation streaming state so a client stop can drop
 	// the agent's late output and persist the partial. Shared with WebAdapter.
 	turns *turnTracker
@@ -158,6 +163,8 @@ type SendMessageRequest struct {
 	EditOf string `json:"edit_of,omitempty"`
 	// ParentID is the newest message the client shows; a stale one gets 409 stale_branch.
 	ParentID string `json:"parent_id,omitempty"`
+	// Model must be one of the agent's AgentConfig.models; unset leaves the choice to the agent.
+	Model string `json:"model,omitempty"`
 }
 
 // sendAttachmentInput is a client-declared attachment reference on a send. Only
@@ -256,6 +263,11 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.offersModel(req.Model) {
+		writeInvalidModel(w)
+		return
+	}
+
 	// One turn at a time, paused-on-interaction included; interaction responses forward directly, not through here.
 	if h.turns != nil {
 		if !h.turns.claim(conversationID) {
@@ -263,6 +275,9 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer h.turns.release(conversationID)
+		if !h.claimClusterTurn(r.Context(), w, conversationID) {
+			return
+		}
 	}
 
 	roomID := r.Header.Get(HeaderRoomID)
@@ -300,10 +315,13 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		attachments = append(attachments, att)
-		protoAtts = append(protoAtts, toProtoAttachment(att))
+		file := toProtoAttachment(att)
+		protoAtts = append(protoAtts, file)
 		if img := inlineImageAttachment(ctx, h.fileStore, att, inlineBudget); img != nil {
 			protoAtts = append(protoAtts, img)
 			inlineBudget -= img.SizeBytes
+		} else if img := adapter.StagedImage(file); img != nil && att.Size > inlineBudget {
+			protoAtts = append(protoAtts, img)
 		}
 	}
 
@@ -329,6 +347,7 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 		Content:        req.Content,
 		ConversationId: conversationID,
 		Attachments:    protoAtts,
+		Model:          req.Model,
 	}
 	if roomID != "" {
 		msg.PlatformContext.PlatformData = map[string]string{"mesh_scope": roomID}
@@ -345,9 +364,9 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 	// inverting turn order or dropping the reply. EnsureForSend also enforces
 	// ownership, rejecting a foreign conversation before the agent runs. (See the
 	// changelog for the full ordering/ownership rationale.)
-	var turn sqlite.UserTurn
+	var turn chatstore.UserTurn
 	if h.chatStore != nil {
-		title := sqlite.TruncateRunes(req.Content, chatTitleMaxRunes)
+		title := chatstore.TruncateRunes(req.Content, chatTitleMaxRunes)
 		owned, err := h.chatStore.EnsureForSend(ctx, conversationID, session.UserID, title)
 		if err != nil {
 			// Couldn't verify ownership (transient store error) — fail closed with
@@ -370,18 +389,18 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		// A failed user-turn write must not run the agent (would persist an
 		// assistant-first / user-less turn).
-		turn, err = h.chatStore.AppendUserTurn(ctx, conversationID, session.UserID, sqlite.TurnInput{
+		turn, err = h.chatStore.AppendUserTurn(ctx, conversationID, session.UserID, chatstore.TurnInput{
 			Content:         req.Content,
 			AttachmentsJSON: marshalAttachments(attachments),
 			EditOf:          req.EditOf,
 			Anchor:          req.ParentID,
 		})
 		if err != nil {
-			if errors.Is(err, sqlite.ErrInvalidEdit) {
+			if errors.Is(err, chatstore.ErrInvalidEdit) {
 				writeInvalidEdit(w)
 				return
 			}
-			if errors.Is(err, sqlite.ErrStaleBranch) {
+			if errors.Is(err, chatstore.ErrStaleBranch) {
 				writeJSON(w, http.StatusConflict, map[string]string{
 					"error":             "stale_branch",
 					"error_description": "the conversation changed since it was loaded; reload it and send again",
@@ -390,7 +409,7 @@ func (h *Handlers) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			// The message cap is terminal, not transient — return 409 with a
 			// machine-readable code so the client keys on it (not the bare status).
-			if errors.Is(err, sqlite.ErrMessageLimitReached) {
+			if errors.Is(err, chatstore.ErrMessageLimitReached) {
 				slog.Warn("[Web] chat conversation at message limit", "conversation", conversationID)
 				writeJSON(w, http.StatusConflict, map[string]string{
 					"error":             "message_limit_reached",
@@ -534,6 +553,20 @@ func (h *Handlers) HandleCancel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	user := &pb.User{Id: session.UserID, Username: session.Username}
+	if owner := h.remoteOwner(r.Context(), conversationID); owner != "" {
+		h.forwardStop(r.Context(), conversationID, owner, user)
+	} else {
+		h.stopTurn(r.Context(), conversationID, user)
+	}
+
+	slog.Debug(fmt.Sprintf("[Web] Conversation stopped: id=%q, user=%q", conversationID, session.UserID)) //nolint:gosec // G706 false positive: %q escapes control characters
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// stopTurn stops the conversation's turn in this sidecar, which must own it or have no live owner.
+func (h *Handlers) stopTurn(ctx context.Context, conversationID string, user *pb.User) {
 	// Mark the turn stopped and capture the partial the client has seen so far.
 	partial := ""
 	if h.turns != nil {
@@ -544,7 +577,7 @@ func (h *Handlers) HandleCancel(w http.ResponseWriter, r *http.Request) {
 	// stops showing it as streaming. Never shrinks an already-finished reply;
 	// when the partial was progressively persisted this is a no-op.
 	if h.chatStore != nil {
-		if _, err := h.chatStore.FinalizeStopped(r.Context(), conversationID, session.UserID, partial); err != nil {
+		if _, err := h.chatStore.FinalizeStopped(ctx, conversationID, user.GetId(), partial); err != nil {
 			slog.Error("[Web] chat finalize stopped failed", "conversation", conversationID, "err", err)
 		}
 	}
@@ -566,19 +599,13 @@ func (h *Handlers) HandleCancel(w http.ResponseWriter, r *http.Request) {
 					Reason: "user stopped generation",
 				},
 			},
-			User: &pb.User{
-				Id:       session.UserID,
-				Username: session.Username,
-			},
+			User: user,
 		}
-		if err := h.feedbackHandler(r.Context(), fb); err != nil {
+		if err := h.feedbackHandler(ctx, fb); err != nil {
 			slog.Debug("[Web] stop signal not delivered to agent", "conversation", conversationID, "err", err)
 		}
 	}
 
-	slog.Debug(fmt.Sprintf("[Web] Conversation stopped: id=%q, user=%q", conversationID, session.UserID)) //nolint:gosec // G706 false positive: %q escapes control characters
-
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // streamTurnTerminal reports whether the latest turn has finished — the assistant
@@ -592,7 +619,7 @@ func (h *Handlers) streamTurnTerminal(ctx context.Context, conversationID string
 	}
 	// An actively streaming turn delivers its finish over the live broadcast;
 	// replaying one here would end the turn early.
-	if h.turns != nil && h.turns.isStreaming(conversationID) {
+	if h.streaming(ctx, conversationID) {
 		return false
 	}
 	//nolint:dogsled // PageMessages returns (msgs, hasMore, oldestSeq, lastRole, err); only the last role and error matter here.
@@ -748,6 +775,10 @@ func (h *Handlers) HandleStream(w http.ResponseWriter, r *http.Request) {
 		LastEventAt:    time.Now(),
 	}
 
+	if owner := h.remoteOwner(ctx, conversationID); owner != "" {
+		h.watchRemote(ctx, conversationID, owner)
+	}
+
 	// With a Last-Event-ID, register + snapshot missed events atomically (see
 	// AddWithResume); otherwise register a fresh subscribe.
 	lastEventID, resuming := parseLastEventID(r)
@@ -759,6 +790,12 @@ func (h *Handlers) HandleStream(w http.ResponseWriter, r *http.Request) {
 		h.connManager.Add(conn)
 	}
 	defer h.connManager.Remove(conversationID, connID)
+	// A turn whose start was announced before this connection registered has an owner row by now.
+	if h.cluster != nil && !h.clusterState.isWatching(conversationID) {
+		if owner := h.remoteOwner(ctx, conversationID); owner != "" {
+			go h.watchRemote(ctx, conversationID, owner)
+		}
+	}
 
 	// Send connected event
 	connectedEvent := NewConnectedEvent(conversationID, connID)
@@ -968,8 +1005,9 @@ func (h *Handlers) HandleAgentConfig(w http.ResponseWriter, r *http.Request) {
 		// wired AND the agent declared it consumes attachments. The client hides
 		// the composer's upload affordance when false, so an agent that never wires
 		// up the files API doesn't advertise an upload that would be ignored.
-		Files bool `json:"files"`
-		Edit  bool `json:"edit"`
+		Files  bool     `json:"files"`
+		Edit   bool     `json:"edit"`
+		Models []string `json:"models,omitempty"`
 	}
 	type agentConfigResp struct {
 		SystemPrompt string           `json:"systemPrompt"`
@@ -1005,8 +1043,9 @@ func (h *Handlers) HandleAgentConfig(w http.ResponseWriter, r *http.Request) {
 		SystemPrompt: config.SystemPrompt,
 		Tools:        tools,
 		Capabilities: capabilitiesResp{
-			Files: h.fileStore != nil && config.GetSupportsFiles(),
-			Edit:  h.editsSupported(),
+			Files:  h.fileStore != nil && config.GetSupportsFiles(),
+			Edit:   h.editsSupported(),
+			Models: config.GetModels(),
 		},
 	}
 

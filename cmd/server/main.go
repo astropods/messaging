@@ -16,12 +16,13 @@ import (
 	"github.com/astropods/messaging/internal/adapter/slack"
 	"github.com/astropods/messaging/internal/adapter/web"
 	"github.com/astropods/messaging/internal/authz"
+	"github.com/astropods/messaging/internal/cluster"
 	"github.com/astropods/messaging/internal/grpc"
 	"github.com/astropods/messaging/internal/internalfeedback"
 	"github.com/astropods/messaging/internal/roomgrant"
 	"github.com/astropods/messaging/internal/store"
+	"github.com/astropods/messaging/internal/store/chatstore"
 	"github.com/astropods/messaging/internal/store/files"
-	"github.com/astropods/messaging/internal/store/sqlite"
 	"github.com/astropods/messaging/internal/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -96,9 +97,69 @@ func main() {
 
 	ctx := context.Background()
 
+	// Initialize the chat store (platform chat UI persistence). CHAT_DATABASE_URL
+	// selects shared Postgres; otherwise CHAT_DB_PATH selects a local SQLite file;
+	// with neither, chat persistence is disabled (local dev).
+	var chatStore *chatstore.Store
+	switch {
+	case cfg.Chat.DatabaseURL != "":
+		if cfg.Chat.PodID == "" {
+			slog.Error("chat store: no pod id, set POD_NAME")
+			os.Exit(1)
+		}
+		cs, err := chatstore.OpenPostgres(ctx, cfg.Chat.DatabaseURL)
+		if err != nil {
+			slog.Error("chat store: open postgres failed", "error", err)
+			os.Exit(1)
+		}
+		cs.SetPodID(cfg.Chat.PodID)
+		chatStore = cs
+		slog.Info("chat store: initialized", "backend", "postgres", "schema", chatstore.PostgresSchema)
+	case cfg.Chat.DBPath != "":
+		cs, err := chatstore.Open(cfg.Chat.DBPath)
+		if err != nil {
+			slog.Error("Failed to initialize chat store", "err", err, "path", cfg.Chat.DBPath)
+			os.Exit(1)
+		}
+		chatStore = cs
+		slog.Info("Chat store initialized", "path", cfg.Chat.DBPath)
+	default:
+		slog.Info("Chat persistence disabled (CHAT_DB_PATH unset)")
+	}
+	if chatStore != nil {
+		defer func() {
+			if err := chatStore.Close(); err != nil {
+				slog.Error("Error closing chat store", "err", err)
+			}
+		}()
+		// A user-last conversation at startup is a turn interrupted before its reply was persisted.
+		if n, err := chatStore.ReapDanglingUserTurns(ctx); err != nil {
+			slog.Error("Failed to reap dangling chat turns", "err", err)
+		} else if n > 0 {
+			slog.Info("Finalized interrupted chat turns on startup", "count", n)
+		}
+	}
+
+	// Sidecars sharing the Postgres chat store reach each other over its NOTIFY bus.
+	var bus *cluster.Bus
+	if chatStore != nil && chatStore.Shared() {
+		bus = cluster.New(cfg.Chat.DatabaseURL, cfg.Chat.PodID)
+		busCtx, cancelBus := context.WithCancel(ctx)
+		defer cancelBus()
+		go bus.Run(busCtx)
+	}
+
 	// Initialize conversation store
 	var conversationStore store.ConversationStore
-	if cfg.Storage.Type == "redis" {
+	if cfg.Chat.DatabaseURL != "" {
+		contexts, err := chatStore.Contexts(ctx, time.Duration(cfg.Storage.TTL)*time.Second)
+		if err != nil {
+			slog.Error("conversation store: open postgres failed", "error", err)
+			os.Exit(1)
+		}
+		conversationStore = contexts
+		slog.Info("conversation store: initialized", "backend", "postgres")
+	} else if cfg.Storage.Type == "redis" {
 		slog.Info("Initializing Redis store", "url", cfg.Storage.RedisURL)
 		redisStore, err := store.NewRedisStore(cfg.Storage.RedisURL, cfg.Storage.TTL)
 		if err != nil {
@@ -130,38 +191,6 @@ func main() {
 
 	// Initialize agent config store
 	agentConfigStore := store.NewAgentConfigStore()
-
-	// Initialize the sidecar-local chat store (platform chat UI persistence).
-	// Disabled when CHAT_DB_PATH is unset (local dev). In deployed sidecars the
-	// path points at a shared persistent volume, so chat survives pod reschedules.
-	var chatStore *sqlite.Store
-	if cfg.Chat.DBPath != "" {
-		cs, err := sqlite.Open(cfg.Chat.DBPath)
-		if err != nil {
-			slog.Error("Failed to initialize chat store", "err", err, "path", cfg.Chat.DBPath)
-			os.Exit(1)
-		}
-		chatStore = cs
-		defer func() {
-			if err := chatStore.Close(); err != nil {
-				slog.Error("Error closing chat store", "err", err)
-			}
-		}()
-		slog.Info("Chat store initialized", "path", cfg.Chat.DBPath)
-		// On startup no turn can be in flight and the in-memory turn tracker is
-		// empty, so any conversation whose latest message is still the user's is a
-		// turn that was interrupted before its assistant row was persisted (agent
-		// crash, or reschedule between the user append and the first progressive
-		// write). Finalize them so they don't derive assistant_streaming=true
-		// forever after the restart.
-		if n, err := chatStore.ReapDanglingUserTurns(ctx); err != nil {
-			slog.Error("Failed to reap dangling chat turns", "err", err)
-		} else if n > 0 {
-			slog.Info("Finalized interrupted chat turns on startup", "count", n)
-		}
-	} else {
-		slog.Info("Chat persistence disabled (CHAT_DB_PATH unset)")
-	}
 
 	// Initialize the agent files store (upload/download). Disabled when FILES_DIR
 	// is unset (local dev). In deployed sidecars the dir is a subtree of the
@@ -202,7 +231,7 @@ func main() {
 	internalFeedbackHandler := buildInternalFeedbackHandler(cfg.Authz)
 
 	// Initialize adapters
-	adapters := initializeAdapters(ctx, cfg, threadStore, agentConfigStore, authorizer, chatStore, fileStore, internalFeedbackHandler)
+	adapters := initializeAdapters(ctx, cfg, threadStore, agentConfigStore, authorizer, chatStore, fileStore, internalFeedbackHandler, bus)
 	if len(adapters) == 0 && !cfg.GRPC.Enabled {
 		slog.Error("No adapters enabled or configured and gRPC is disabled")
 		os.Exit(1)
@@ -338,7 +367,7 @@ func main() {
 }
 
 // initializeAdapters creates and initializes adapters based on configuration
-func initializeAdapters(ctx context.Context, cfg *config.Config, threadStore *store.ThreadHistoryStore, agentConfigStore *store.AgentConfigStore, authorizer authz.Authorizer, chatStore *sqlite.Store, fileStore files.FileStore, internalFeedbackHandler adapter.InternalFeedbackHandler) map[string]adapter.Adapter {
+func initializeAdapters(ctx context.Context, cfg *config.Config, threadStore *store.ThreadHistoryStore, agentConfigStore *store.AgentConfigStore, authorizer authz.Authorizer, chatStore *chatstore.Store, fileStore files.FileStore, internalFeedbackHandler adapter.InternalFeedbackHandler, bus *cluster.Bus) map[string]adapter.Adapter {
 	adapters := make(map[string]adapter.Adapter)
 
 	// Initialize Slack adapter if enabled
@@ -350,6 +379,11 @@ func initializeAdapters(ctx context.Context, cfg *config.Config, threadStore *st
 		} else {
 			slackAdapter.SetAuthorizer(authorizer)
 			slackAdapter.SetInternalFeedbackHandler(internalFeedbackHandler)
+			slackAdapter.SetFileStore(fileStore)
+			slackAdapter.SetFileLimit(cfg.Files.MaxBytes)
+			if bus != nil {
+				slackAdapter.SetCluster(bus, chatStore)
+			}
 			adapters["slack"] = slackAdapter
 			slog.Info("Slack adapter initialized")
 		}
@@ -378,7 +412,7 @@ func initializeAdapters(ctx context.Context, cfg *config.Config, threadStore *st
 			webOpts = append(webOpts, web.WithSessionManager(web.NewAstroServerSessionManager()))
 		}
 		// Back interactions with the durable SQLite store when present (otherwise
-		// the adapter defaults to the in-memory store). Guarded so a nil *sqlite.Store
+		// the adapter defaults to the in-memory store). Guarded so a nil *chatstore.Store
 		// isn't wrapped into a non-nil interface.
 		if chatStore != nil {
 			webOpts = append(webOpts, web.WithInteractionStore(chatStore))
@@ -399,6 +433,10 @@ func initializeAdapters(ctx context.Context, cfg *config.Config, threadStore *st
 			webAdapter.SetAuthorizer(authorizer)
 			webAdapter.SetChatStore(chatStore)
 			webAdapter.SetFileStore(fileStore)
+			webAdapter.SetFileLimit(cfg.Files.MaxBytes)
+			if bus != nil {
+				webAdapter.SetCluster(bus)
+			}
 			adapters["web"] = webAdapter
 			slog.Info("Web adapter initialized")
 		}
@@ -410,10 +448,10 @@ func initializeAdapters(ctx context.Context, cfg *config.Config, threadStore *st
 			URL:   cfg.Mesh.URL,
 			Token: cfg.Authz.IdentityToken,
 			Name:  cfg.Mesh.Name,
-			Skills: func() []mesh.Skill {
-				out := make([]mesh.Skill, 0, len(cfg.Mesh.Skills))
-				for _, s := range cfg.Mesh.Skills {
-					out = append(out, mesh.Skill{Name: s.Name, Description: s.Description})
+			Jobs: func() []mesh.Job {
+				out := make([]mesh.Job, 0, len(cfg.Mesh.Jobs))
+				for _, s := range cfg.Mesh.Jobs {
+					out = append(out, mesh.Job{Name: s.Name, Description: s.Description})
 				}
 				return out
 			}(),

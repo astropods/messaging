@@ -6,11 +6,13 @@ Go messaging service that connects AI agents to messaging platforms via gRPC bid
 
 - **gRPC bidirectional streaming** — real-time message flow between agents and platforms
 - **Slack adapter** — Socket Mode, AI status indicators, suggested prompts, rate limiting, observe-channel mode
+- **Slack files**: files on any message the adapter forwards (a mention, DM, thread reply, or observed message), and earlier files in a mentioned thread, are staged in the files store for the agent; files the agent returns are uploaded into the thread. The Slack app needs the `files:read` and `files:write` bot scopes
 - **Web adapter** — HTTP/SSE for browser-based clients
 - **Thread history** — tracks edits and deletions in memory
 - **Storage** — Redis or in-memory conversation store
-- **Chat persistence** — deployment web-chat history in a deployment-local SQLite store, durable on the agent's shared disk (see `CHAT_DB_PATH`)
+- **Chat persistence** — deployment web-chat history in a deployment-local SQLite store, durable on the agent's shared disk (see `CHAT_DB_PATH`), or in Postgres shared by several sidecars (see `CHAT_DATABASE_URL`)
 - **Message edits**: an edited web-chat message starts a new branch of the conversation; agents that set `supports_history` receive the branch as `Message.history`
+- **Model switching**: an agent that declares `AgentConfig.models` gets a model picker in web chat; a send names one of those models and the agent receives it as `Message.model`
 - **Multi-arch Docker image** — `linux/amd64` and `linux/arm64`
 
 ## Project Structure
@@ -42,7 +44,7 @@ messaging/
 
 ### Prerequisites
 
-- Go 1.25+
+- Go 1.26+
 - Redis (or set `STORAGE_TYPE=memory` to use the in-memory store)
 - A Slack app with Socket Mode enabled, only if you use the Slack adapter (bot token + app token)
 
@@ -128,12 +130,26 @@ THREAD_HISTORY_MAX_SIZE=1000
 THREAD_HISTORY_MAX_MESSAGES=50
 THREAD_HISTORY_TTL_HOURS=24
 
+# Files store (web uploads, Slack files, agent output). Unset disables it.
+# astro-server points this at a subtree of the agent's shared disk.
+FILES_DIR=
+# Largest file, in MiB, moved in either direction through any adapter.
+# Unset uses 100; 0 turns the per-file limit off.
+FILES_MAX_MB=
+
 # Chat persistence (deployment web chat)
 # SQLite file backing the chat-page API (conversations + messages). In deployed
 # sidecars astro-server sets this to a path on the agent's shared persistent
 # disk, so history survives pod reschedules. Unset (default) disables
 # persistence — used for local dev.
 CHAT_DB_PATH=
+# Postgres URL shared by every sidecar replica. Wins over CHAT_DB_PATH and
+# STORAGE_TYPE: chat and conversation contexts both live in the
+# astro_messaging schema, which the sidecar creates and migrates on start.
+CHAT_DATABASE_URL=
+# This sidecar's id among those sharing CHAT_DATABASE_URL. Defaults to the
+# hostname, which is the pod name in Kubernetes.
+POD_NAME=
 
 # Logging: debug (default), info, warn, error
 LOG_LEVEL=debug
@@ -157,7 +173,7 @@ Scrape endpoint: `http://<host>:9091/metrics`
 | `messaging_messages_received_total` | Counter | `platform` | Messages that passed adapter filtering and reached the gRPC layer |
 | `messaging_messages_forwarded_total` | Counter | `platform` | Messages successfully sent to an agent stream |
 | `messaging_messages_dropped_total` | Counter | `platform`, `reason` | Messages dropped before reaching an agent (`no_agent`, `allowlist`, `bot_filtered`, `app_mention_dedup`) |
-| `messaging_slack_events_total` | Counter | `event_type` | Slack events by type: `dm`, `thread_reply`, `mention`, `reaction`, `observed_top` |
+| `messaging_slack_events_total` | Counter | `event_type` | Slack events by type: `dm`, `thread_reply`, `mention`, `reaction`, `reaction_removed`, `observed_top` |
 | `messaging_agent_responses_total` | Counter | `type` | Agent responses routed back to platform adapters |
 | `messaging_routing_errors_total` | Counter | `adapter` | Errors delivering agent responses to adapters |
 | `messaging_active_streams` | Gauge | — | Currently open bidirectional gRPC agent streams |
@@ -363,7 +379,9 @@ Uses PyPA trusted publishing — no token storage required.
 2. Enable **Socket Mode** and generate an app-level token (`connections:write` scope)
 3. Add bot token scopes: `chat:write`, `channels:history`, `groups:history`, `im:history`, `app_mentions:read`
 4. Subscribe to events: `message.channels`, `message.groups`, `message.im`, `app_mention`
-5. Install to workspace
+5. For `actionable_reactions`, also add the `reactions:read` scope and subscribe to `reaction_added` and `reaction_removed`
+6. For Slack's Stop button, turn on the agent experience on the app's **Agents** page, which adds `assistant:write`, and subscribe to `agent_session_stopped`. An app on the outdated experience shows no Stop button
+7. Install to workspace
 
 ### Observe channels
 
@@ -379,5 +397,15 @@ Behaviour in an observe channel:
 - Posts that `@`-mention the bot still flow through `app_mention` only (no double-delivery).
 - Slack retries / rapid duplicates are suppressed by an in-memory dedup (2-minute window).
 - Per-user authz is bypassed — the user did not address the bot, so operator-configured grants don't apply. Tighten `allowed_channel_ids` if you need a channel-level gate.
+
+### Mention user IDs
+
+Set `mention_user_ids` to forward a top-level message from **any** channel the bot is in, when it `<@mentions>` one of the listed users. It is forwarded exactly like an observed message, so the channel needs no entry in `observe_channel_ids`. Useful for an agent that collects what is asked of one person.
+
+```json
+{ "mention_user_ids": ["U0123ABCDEF"] }
+```
+
+Thread replies already reach the agent from every channel the bot is in, so this covers the top-level case. Slack sends nothing from a channel the bot is not a member of.
 
 Every outbound `pb.Message` from the Slack adapter also carries `PlatformContext.bot_user_id` (resolved once at init from `auth.test`). The adapter strips `<@bot>` from `app_mention` content; this field lets the agent still detect "I was mentioned" — including on observed traffic.

@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/slack-go/slack"
@@ -104,6 +105,10 @@ func renderBlocks(text string, blocks slack.Blocks) string {
 
 // renderBlock renders a single Block Kit block to plain text. Non-text
 // blocks (divider, image, actions, file, input) return "".
+//
+// A table is its own block, never part of rich_text, and Slack leaves it
+// out of `text`. A markdown table pasted into the composer arrives this way,
+// so it renders even when `text` is present.
 func renderBlock(block slack.Block) string {
 	switch b := block.(type) {
 	case *slack.SectionBlock:
@@ -140,8 +145,71 @@ func renderBlock(block slack.Block) string {
 			}
 		}
 		return strings.Join(parts, "\n")
+
+	case *slack.TableBlock:
+		return renderTable(b)
 	}
 	return ""
+}
+
+// renderTable renders a table block as a markdown table, the first row as the
+// header, which is how Slack shows a pasted table. Short rows are padded so
+// every row has the same number of columns.
+func renderTable(b *slack.TableBlock) string {
+	cols := 0
+	for _, row := range b.Rows {
+		cols = max(cols, len(row))
+	}
+	if cols == 0 {
+		return ""
+	}
+	line := func(cells []string) string {
+		for len(cells) < cols {
+			cells = append(cells, "")
+		}
+		return "| " + strings.Join(cells, " | ") + " |"
+	}
+	lines := make([]string, 0, len(b.Rows)+1)
+	for i, row := range b.Rows {
+		cells := make([]string, len(row))
+		for j, c := range row {
+			cells[j] = renderTableCell(c)
+		}
+		lines = append(lines, line(cells))
+		if i == 0 {
+			sep := make([]string, cols)
+			for j := range sep {
+				sep[j] = "---"
+			}
+			lines = append(lines, line(sep))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// renderTableCell renders one cell on a single line, escaping the pipe that
+// would otherwise end it. A nil cell is an empty one, which Slack sends as null.
+func renderTableCell(c slack.TableCell) string {
+	var s string
+	switch cell := c.(type) {
+	case *slack.TableRichTextCell:
+		parts := make([]string, 0, len(cell.Elements))
+		for _, e := range cell.Elements {
+			if t := renderRichTextElement(e); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		s = strings.Join(parts, " ")
+	case *slack.TableRawTextCell:
+		s = cell.Text
+	case *slack.TableRawNumberCell:
+		s = cell.Text
+		if s == "" {
+			s = strconv.FormatFloat(cell.Value, 'f', -1, 64)
+		}
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.ReplaceAll(s, "|", "\\|")
 }
 
 // renderRichTextElement handles the rich_text container variants:

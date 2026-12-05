@@ -26,6 +26,8 @@ export interface Message {
    * An agent with `supportsHistory` replaces its stored history with them first.
    */
   history?: ConversationHistory | null;
+  /** The model the user picked in chat, one of `AgentConfig.models`. Empty when none was picked. */
+  model?: string;
 }
 
 /** The turns before a message on the conversation's active branch. */
@@ -398,12 +400,14 @@ export interface AgentConfig {
    */
   supportsFiles?: boolean;
   /**
-   * @deprecated Ignored. Declare mesh skills in `astropods.yml` under
-   * `agent.skills`; the platform passes them to the sidecar.
+   * @deprecated Ignored. Declare mesh jobs in `astropods.yml` under
+   * `agent.jobs`; the platform passes them to the sidecar.
    */
   skills?: AgentSkill[];
   /** Set true when the agent replaces its stored history with `Message.history`; enables message editing. */
   supportsHistory?: boolean;
+  /** Models a chat user can pick from, the first being the agent's default. Two or more show a picker. */
+  models?: string[];
 }
 
 export interface AgentSkill {
