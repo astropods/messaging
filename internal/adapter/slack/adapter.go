@@ -1180,10 +1180,11 @@ func (a *SlackAdapter) handleAppMention(ctx context.Context, ev *slackevents.App
 	}
 
 	conversationID := fmt.Sprintf("%s-%s", ev.Channel, threadID)
-	// Render any Block Kit content into the merged text, then strip bot
-	// mentions from the combined string — rich_text user elements get
-	// rendered as <@U…> by renderBlocks, so the same regex handles them.
-	text := stripMentions(renderMessage(ev.Text, ev.Blocks, ev.Attachments))
+	// Render any Block Kit content into the merged text, then strip the bot's
+	// own mention from the combined string. rich_text user elements render as
+	// <@U…> too, so one pass covers them. Other people's mentions stay: the
+	// agent needs them to know who a request is about.
+	text := stripMentions(renderMessage(ev.Text, ev.Blocks, ev.Attachments), a.botUserID)
 
 	// When the mention is a reply inside an existing thread, prepend the thread
 	// transcript so the agent sees the discussion it was summoned into — an
@@ -1591,8 +1592,16 @@ func ParseMessageID(messageID string) (string, string) {
 	return parts[0], parts[1]
 }
 
-func stripMentions(text string) string {
-	re := regexp.MustCompile(`<@[A-Z0-9]+>`)
-	text = re.ReplaceAllString(text, "")
+// stripMentions removes the bot's own mention, the one that summoned it, and
+// keeps every other. With no bot user ID, as when auth.test failed at init, it
+// can't tell the bot's mention apart and removes them all, as before.
+func stripMentions(text, botUserID string) string {
+	if botUserID == "" {
+		text = anyMention.ReplaceAllString(text, "")
+	} else {
+		text = strings.ReplaceAll(text, "<@"+botUserID+">", "")
+	}
 	return strings.TrimSpace(text)
 }
+
+var anyMention = regexp.MustCompile(`<@[A-Z0-9]+>`)
