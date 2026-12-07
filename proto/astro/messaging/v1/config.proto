@@ -21,6 +21,8 @@ message AgentConfig {
   // Models a chat user can pick from, the first being the agent's default. The
   // web client shows a model picker when there are two or more.
   repeated string models = 6;
+  // Agent accepts PlatformFeedback.steer during a turn and answers with SteerOutcome.
+  bool supports_steering = 7;
 }
 
 message AgentSkill {

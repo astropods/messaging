@@ -492,3 +492,33 @@ describe('Proto-loader binary roundtrip: AgentConfig supportsHistory', () => {
     expect(result.agentConfig.supportsHistory).toBe(true);
   });
 });
+
+describe('Proto-loader binary roundtrip: steering', () => {
+  it('carries a steer to the agent inside the feedback oneof', () => {
+    const result = deserializeResponse(
+      serializeResponse({
+        conversationId: 'conv-s',
+        feedback: { conversationId: 'conv-s', steer: { messageId: 'q-1', content: 'focus on cost' } },
+      }),
+    );
+    expect(result.feedback.feedback).toBe('steer');
+    expect(result.feedback.steer).toEqual({ messageId: 'q-1', content: 'focus on cost' });
+  });
+
+  it('carries the steer outcome back as an agentResponse payload', () => {
+    const result = deserializeRequest(
+      serializeRequest({
+        agentResponse: { conversationId: 'conv-s', steerOutcome: { messageId: 'q-1', delivered: false, reason: 'finished' } },
+      }),
+    );
+    expect(result.agentResponse.payload).toBe('steerOutcome');
+    expect(result.agentResponse.steerOutcome).toEqual({ messageId: 'q-1', delivered: false, reason: 'finished' });
+  });
+
+  it('carries supportsSteering on the agent config', () => {
+    const result = deserializeRequest(
+      serializeRequest({ agentConfig: { systemPrompt: '', tools: [], supportsSteering: true } }),
+    );
+    expect(result.agentConfig.supportsSteering).toBe(true);
+  });
+});
