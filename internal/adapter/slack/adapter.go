@@ -632,9 +632,9 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 	}
 	images, rest, imageSkips := a.imageAttachments(ctx, uploads)
 
-	senderID := ev.User
+	senderID, senderName := ev.User, ""
 	if senderID == "" {
-		senderID = ev.BotID
+		senderID, senderName = ev.BotID, ev.Username
 	}
 
 	// Convert to pb.Message
@@ -654,7 +654,8 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 			BotUserId:    a.botUserID,
 		},
 		User: &pb.User{
-			Id: senderID,
+			Id:       senderID,
+			Username: senderName,
 		},
 	}
 

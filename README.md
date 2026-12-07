@@ -417,7 +417,7 @@ The adapter drops every message a bot posted, so alerts from monitoring bots nev
 ```
 
 - A listed bot's message is forwarded like any observed message: `EVENT_KIND_OBSERVED`, threaded under itself, deduplicated, no per-user authz.
-- `User.id` is the bot's user id, or its bot id for a message posted through an incoming webhook (`bot_message`), which has no user.
+- `User.id` is the bot's user id, or its bot id for a message posted through an incoming webhook (`bot_message`), which has no user. For a webhook message `User.username` is the webhook's display name, since a bot id cannot be looked up.
 - A bot's reply in a thread, a listed bot's post in a channel that is not observed, and any other bot are still dropped.
 - The adapter's own bot is never forwarded, even if listed, so the agent does not answer itself.
 

@@ -6,7 +6,7 @@ Example: a CloudWatch app posts `ALARM: payments-latency` at the top of an obser
 
 # Design
 
-`observe_bot_ids` in `SLACK_CONFIG` lists bot ids (`B…`) or bot user ids (`U…`). A message from a listed bot is handled as observed when it is a top-level message in a channel in `observe_channel_ids`: it is forwarded as `EVENT_KIND_OBSERVED`, deduplicated, and threaded under itself. The `bot_message` subtype that incoming webhooks use is accepted for a listed bot, and the sender id falls back to the bot id because such a message has no user.
+`observe_bot_ids` in `SLACK_CONFIG` lists bot ids (`B…`) or bot user ids (`U…`). A message from a listed bot is handled as observed when it is a top-level message in a channel in `observe_channel_ids`: it is forwarded as `EVENT_KIND_OBSERVED`, deduplicated, and threaded under itself. The `bot_message` subtype that incoming webhooks use is accepted for a listed bot, and the sender id falls back to the bot id because such a message has no user. The username is then the webhook's own display name (`username` on the event), because a bot id cannot be looked up like a user id.
 
 Everything else a bot posts is dropped as before: other bots, a listed bot's thread replies, and its posts in a channel that is not observed. The adapter's own bot is never forwarded, even if listed, since the bot id and user id from `auth.test` are compared first.
 
