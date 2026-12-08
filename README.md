@@ -408,4 +408,17 @@ Set `mention_user_ids` to forward a top-level message from **any** channel the b
 
 Thread replies already reach the agent from every channel the bot is in, so this covers the top-level case. Slack sends nothing from a channel the bot is not a member of.
 
+### Observe bots
+
+The adapter drops every message a bot posted, so alerts from monitoring bots never reach the agent. Set `observe_bot_ids` in `SLACK_CONFIG` to forward the top-level messages of listed bots in the channels in `observe_channel_ids`. An entry is a bot id (`B…`) or a bot user id (`U…`).
+
+```json
+{ "observe_channel_ids": ["C0123ABCDEF"], "observe_bot_ids": ["B0123ABCDEF"] }
+```
+
+- A listed bot's message is forwarded like any observed message: `EVENT_KIND_OBSERVED`, threaded under itself, deduplicated, no per-user authz.
+- `User.id` is the bot's user id, or its bot id for a message posted through an incoming webhook (`bot_message`), which has no user. For a webhook message `User.username` is the webhook's display name, since a bot id cannot be looked up.
+- A bot's reply in a thread, a listed bot's post in a channel that is not observed, and any other bot are still dropped.
+- The adapter's own bot is never forwarded, even if listed, so the agent does not answer itself.
+
 Every outbound `pb.Message` from the Slack adapter also carries `PlatformContext.bot_user_id` (resolved once at init from `auth.test`). The adapter strips `<@bot>` from `app_mention` content; this field lets the agent still detect "I was mentioned" — including on observed traffic.

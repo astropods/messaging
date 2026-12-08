@@ -61,10 +61,19 @@ type SlackAdapter struct {
 	// message in any channel (built from config.MentionUserIDs at init).
 	mentionTokens []string
 
+	// observeBots is the set of bot ids and bot user ids whose top-level
+	// messages in an observe channel are forwarded (built from
+	// config.ObserveBotIDs at init).
+	observeBots map[string]bool
+
 	// botUserID is the authed bot user (U…), resolved via auth.test at init when
 	// observe channels are configured. Used to drop top-level messages that
 	// contain <@botUserID> so they don't double-deliver with app_mention.
 	botUserID string
+
+	// botID is the authed bot's B… id, resolved with botUserID. The adapter's
+	// own messages are never forwarded as observed bot messages.
+	botID string
 
 	// msgDedup suppresses duplicate top-level deliveries (Slack retries) in
 	// observe channels.
@@ -266,6 +275,12 @@ func (a *SlackAdapter) Initialize(ctx context.Context, config adapter.Config) er
 			a.mentionTokens = append(a.mentionTokens, "<@"+id+">")
 		}
 	}
+	a.observeBots = make(map[string]bool, len(config.ObserveBotIDs))
+	for _, id := range config.ObserveBotIDs {
+		if id != "" {
+			a.observeBots[id] = true
+		}
+	}
 	if len(a.observeChannels) > 0 || len(a.mentionTokens) > 0 {
 		a.msgDedup = newSlackMsgDedup(512)
 	}
@@ -279,11 +294,12 @@ func (a *SlackAdapter) Initialize(ctx context.Context, config adapter.Config) er
 		slog.Warn("[Slack] AuthTest failed during init; bot_user_id will be empty", "err", err)
 	} else if auth.UserID != "" {
 		a.botUserID = auth.UserID
+		a.botID = auth.BotID
 		slog.Info("[Slack] resolved bot user id from auth.test", "bot_user_id", a.botUserID)
 	}
 
-	slog.Info(fmt.Sprintf("[Slack] Adapter initialized (Socket Mode: %v, observe channels: %v, mention user IDs: %v, actionable reactions: %v, allowed channels: %v, allowed user IDs: %v)",
-		config.SocketMode, config.ObserveChannelIDs, config.MentionUserIDs, config.ActionableReactions, config.AllowedChannelIDs, config.AllowedUserIDs))
+	slog.Info(fmt.Sprintf("[Slack] Adapter initialized (Socket Mode: %v, observe channels: %v, mention user IDs: %v, observe bot IDs: %v, actionable reactions: %v, allowed channels: %v, allowed user IDs: %v)",
+		config.SocketMode, config.ObserveChannelIDs, config.MentionUserIDs, config.ObserveBotIDs, config.ActionableReactions, config.AllowedChannelIDs, config.AllowedUserIDs))
 	return nil
 }
 
@@ -506,21 +522,34 @@ func (a *SlackAdapter) mentionsWatchedUser(text string) bool {
 	return false
 }
 
+func (a *SlackAdapter) isObservedBot(ev *slackevents.MessageEvent) bool {
+	if ev.BotID == "" || ev.BotID == a.botID || (a.botUserID != "" && ev.User == a.botUserID) {
+		return false
+	}
+	return a.observeBots[ev.BotID] || a.observeBots[ev.User]
+}
+
 func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.MessageEvent, teamID string, attachments []slack.Attachment) {
+	observedBot := a.isObservedBot(ev)
+
 	// Filter out bot messages
-	if ev.BotID != "" {
+	if ev.BotID != "" && !observedBot {
 		metrics.MessagesDropped.WithLabelValues("slack", "bot_filtered").Inc()
 		return
 	}
 
 	// Filter out message subtypes we don't want to process. file_share carries uploads.
-	if ev.SubType != "" && ev.SubType != "thread_broadcast" && ev.SubType != "file_share" {
+	if ev.SubType != "" && ev.SubType != "thread_broadcast" && ev.SubType != "file_share" && !(observedBot && ev.SubType == "bot_message") {
 		return
 	}
 
 	isDM := isDMChannel(ev.Channel)
 	isChannel := ev.Channel != "" && !isDM
 	topLevelInChannel := isChannel && ev.ThreadTimeStamp == ""
+	if observedBot && !(topLevelInChannel && a.observeChannels[ev.Channel]) {
+		metrics.MessagesDropped.WithLabelValues("slack", "bot_filtered").Inc()
+		return
+	}
 	observe := topLevelInChannel && (a.observeChannels[ev.Channel] || a.mentionsWatchedUser(ev.Text))
 
 	// Slack delivers both message.channels and app_mention for a mention, inside
@@ -603,6 +632,11 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 	}
 	images, rest, imageSkips := a.imageAttachments(ctx, uploads)
 
+	senderID, senderName := ev.User, ""
+	if senderID == "" {
+		senderID, senderName = ev.BotID, ev.Username
+	}
+
 	// Convert to pb.Message
 	msg := &pb.Message{
 		Id:             uuid.NewString(),
@@ -620,7 +654,8 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 			BotUserId:    a.botUserID,
 		},
 		User: &pb.User{
-			Id: ev.User,
+			Id:       senderID,
+			Username: senderName,
 		},
 	}
 
