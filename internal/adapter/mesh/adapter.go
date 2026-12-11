@@ -408,10 +408,20 @@ func (a *Adapter) HandleAgentResponse(_ context.Context, resp *pb.AgentResponse)
 		}})
 	case *pb.AgentResponse_Error:
 		a.untrack(t.conversationID)
-		return a.finish(s, t, "failed", p.Error.Message)
+		return a.finish(s, t, "failed", failureReason(t, p.Error))
 	}
 	return nil
 }
+
+// failureReason gives a task's requester the agent's Details; a plain message keeps the user-facing Message.
+func failureReason(t *turn, e *pb.ErrorResponse) string {
+	if t.taskID == "" || e.GetDetails() == "" {
+		return e.GetMessage()
+	}
+	return errorNamePrefix.ReplaceAllString(e.GetDetails(), "")
+}
+
+var errorNamePrefix = regexp.MustCompile(`^\w*Error: `)
 
 func (a *Adapter) finish(s *session, t *turn, state, body string) error {
 	if t.taskID == "" {
