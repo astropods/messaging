@@ -238,3 +238,35 @@ func TestExpiredGrantIsNotServed(t *testing.T) {
 		t.Fatal("an expired grant was served")
 	}
 }
+
+func TestFailedTaskCarriesTheAgentsReasonNotTheChatMessage(t *testing.T) {
+	g := newFakeGateway(t)
+	a, got, conn := startAdapter(t, g)
+
+	offer := &envelope{ID: "m1", From: "acct/overseer", To: "acct/dep-1", Kind: "task", TaskID: "t_1", Parts: text("Add an evaluator")}
+	if err := conn.WriteJSON(&frame{Type: "deliver", DeliveryID: "d_1", Offer: true, Envelope: offer}); err != nil {
+		t.Fatal(err)
+	}
+	claim := g.next(func(f *frame) bool { return f.Type == "claim" })
+	if err := conn.WriteJSON(&frame{Type: "granted", Re: claim.Seq, TaskID: "t_1", Grant: signGrant(t, "t_1", time.Now().Add(5*time.Minute))}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the task never reached the agent")
+	}
+
+	if err := a.HandleAgentResponse(context.Background(), &pb.AgentResponse{ConversationId: "t_1", Payload: &pb.AgentResponse_Error{Error: &pb.ErrorResponse{
+		Message: "The agent couldn't finish its reply.", Details: "TaskError: Bad payload: the task has no Payload section",
+	}}}); err != nil {
+		t.Fatalf("agent response: %v", err)
+	}
+	status := g.next(func(f *frame) bool { return f.Type == "send" && f.Envelope != nil && f.Envelope.Kind == "status" })
+	if status.Envelope.State != "failed" {
+		t.Fatalf("state = %q, want failed", status.Envelope.State)
+	}
+	if body := status.Envelope.Parts[0].Text; body != "Bad payload: the task has no Payload section" {
+		t.Errorf("failure text = %q, want the agent's reason without the error name, so the room shows why the task failed", body)
+	}
+}
