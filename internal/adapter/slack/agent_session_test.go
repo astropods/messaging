@@ -236,6 +236,56 @@ func TestAppMention_EndsTheAgentSessionWhenDispatchFails(t *testing.T) {
 	}
 }
 
+func TestHandleMessage_DMThreadReplyOpensAnAgentSessionSoSlackShowsStop(t *testing.T) {
+	a, calls, _ := newStopTestAdapter(t)
+	var dispatched int
+	a.msgHandler = func(context.Context, *pb.Message) error {
+		dispatched++
+		return nil
+	}
+
+	a.handleMessage(t.Context(), &slackevents.MessageEvent{Channel: "D1", User: "U1", Text: "hi", TimeStamp: "2.2", ThreadTimeStamp: "1.1"}, "T1", nil)
+
+	if dispatched != 1 {
+		t.Fatalf("the DM thread reply must reach the agent, got %d dispatches", dispatched)
+	}
+	if got := sessionStatuses(calls); !slices.Equal(got, []string{"processing D1 1.1"}) {
+		t.Errorf("Slack shows Stop only for a processing session; got session updates %v", got)
+	}
+}
+
+func TestHandleMessage_DMThreadReplyEndsTheAgentSessionWhenDispatchFails(t *testing.T) {
+	a, calls, _ := newStopTestAdapter(t)
+	a.msgHandler = func(context.Context, *pb.Message) error { return errors.New("agent unreachable") }
+
+	a.handleMessage(t.Context(), &slackevents.MessageEvent{Channel: "D1", User: "U1", Text: "hi", TimeStamp: "2.2", ThreadTimeStamp: "1.1"}, "T1", nil)
+
+	if got := sessionStatuses(calls); !slices.Equal(got, []string{"processing D1 1.1", "active D1 1.1"}) {
+		t.Errorf("a failed DM thread reply must not leave the session processing; got session updates %v", got)
+	}
+}
+
+func TestHandleMessage_OpensNoAgentSessionOutsideADMThread(t *testing.T) {
+	events := map[string]*slackevents.MessageEvent{
+		"top-level DM":         {Channel: "D1", User: "U1", Text: "hi", TimeStamp: "1.1"},
+		"channel thread reply": {Channel: "C1", User: "U1", Text: "hi", TimeStamp: "2.2", ThreadTimeStamp: "1.1"},
+	}
+	for name, ev := range events {
+		for _, dispatchErr := range []error{nil, errors.New("agent unreachable")} {
+			t.Run(fmt.Sprintf("%s, dispatch error: %v", name, dispatchErr), func(t *testing.T) {
+				a, calls, _ := newStopTestAdapter(t)
+				a.msgHandler = func(context.Context, *pb.Message) error { return dispatchErr }
+
+				a.handleMessage(t.Context(), ev, "T1", nil)
+
+				if got := sessionStatuses(calls); len(got) != 0 {
+					t.Errorf("no agent session may be opened or ended here, got session updates %v", got)
+				}
+			})
+		}
+	}
+}
+
 func TestAgentReply_EndsTheAgentSessionAfterPosting(t *testing.T) {
 	a, calls, _ := newStopTestAdapter(t)
 	a.openSession(t.Context(), "C1", "1.1")

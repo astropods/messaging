@@ -626,9 +626,13 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 
 	// Call handler if registered
 	if a.msgHandler != nil {
+		if isDM && threadID != "" {
+			a.openSession(ctx, ev.Channel, threadID)
+		}
 		if err := a.dispatch(ctx, msg, teamID, stagedFiles{message: rest}); err != nil {
 			slog.Error(fmt.Sprintf("[Slack] Error handling message: %v", err))
 			a.sendErrorMessage(ctx, ev.Channel, threadID, err)
+			a.endSession(ctx, ev.Channel, threadID)
 		}
 	}
 }
