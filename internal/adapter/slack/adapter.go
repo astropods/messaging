@@ -590,9 +590,14 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 		threadID = ev.TimeStamp
 	}
 
+	senderID, senderName := ev.User, ""
+	if senderID == "" {
+		senderID, senderName = ev.BotID, ev.Username
+	}
+
 	// Allowlist: if configured, only allow messages from allowed channels or users
-	if !a.isAllowed(ev.Channel, ev.User, isDM) {
-		slog.Debug(fmt.Sprintf("[Slack] Message from disallowed channel=%s or user=%s", ev.Channel, ev.User))
+	if !a.isAllowed(ev.Channel, senderID, isDM) {
+		slog.Debug(fmt.Sprintf("[Slack] Message from disallowed channel=%s or user=%s", ev.Channel, senderID))
 		metrics.MessagesDropped.WithLabelValues("slack", "allowlist").Inc()
 		if !a.observeChannels[ev.Channel] && !observe {
 			a.sendNotEnabledMessage(ctx, ev.Channel, threadID)
@@ -631,11 +636,6 @@ func (a *SlackAdapter) handleMessage(ctx context.Context, ev *slackevents.Messag
 		uploads = ev.Message.Files
 	}
 	images, rest, imageSkips := a.imageAttachments(ctx, uploads)
-
-	senderID, senderName := ev.User, ""
-	if senderID == "" {
-		senderID, senderName = ev.BotID, ev.Username
-	}
 
 	// Convert to pb.Message
 	msg := &pb.Message{
