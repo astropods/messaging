@@ -295,6 +295,68 @@ func TestHandleMessage_ObserveChannel_DuplicateSuppressed(t *testing.T) {
 	}
 }
 
+func TestHandleMessage_ObserveBotIDs(t *testing.T) {
+	cases := []struct {
+		name     string
+		ev       slackevents.MessageEvent
+		listed   []string
+		forward  bool
+		wantID   string
+		wantName string
+	}{
+		{"listed bot user id is forwarded", slackevents.MessageEvent{Channel: "C1", User: "UALERT", BotID: "B1", Text: "alert", TimeStamp: "1.1"}, []string{"UALERT"}, true, "UALERT", ""},
+		{"listed bot id is forwarded", slackevents.MessageEvent{Channel: "C1", User: "UALERT", BotID: "B1", Text: "alert", TimeStamp: "1.1"}, []string{"B1"}, true, "UALERT", ""},
+		{"webhook bot_message has no user: bot id and the webhook name", slackevents.MessageEvent{Channel: "C1", BotID: "B2", Username: "Deploy hook", SubType: "bot_message", Text: "alert", TimeStamp: "1.1"}, []string{"B2"}, true, "B2", "Deploy hook"},
+		{"webhook bot_message without a name", slackevents.MessageEvent{Channel: "C1", BotID: "B2", SubType: "bot_message", Text: "alert", TimeStamp: "1.1"}, []string{"B2"}, true, "B2", ""},
+		{"unlisted bot is dropped", slackevents.MessageEvent{Channel: "C1", User: "UOTHER", BotID: "B3", Text: "x", TimeStamp: "1.1"}, []string{"B1"}, false, "", ""},
+		{"unlisted webhook bot_message is dropped", slackevents.MessageEvent{Channel: "C1", BotID: "B3", Username: "Other hook", SubType: "bot_message", Text: "x", TimeStamp: "1.1"}, []string{"B1"}, false, "", ""},
+		{"no list: a bot is dropped as before", slackevents.MessageEvent{Channel: "C1", User: "UALERT", BotID: "B1", Text: "x", TimeStamp: "1.1"}, nil, false, "", ""},
+		{"listed bot in a channel that is not observed", slackevents.MessageEvent{Channel: "C9", User: "UALERT", BotID: "B1", Text: "x", TimeStamp: "1.1"}, []string{"B1"}, false, "", ""},
+		{"listed bot thread reply is dropped", slackevents.MessageEvent{Channel: "C1", User: "UALERT", BotID: "B1", Text: "x", TimeStamp: "1.2", ThreadTimeStamp: "1.1"}, []string{"B1"}, false, "", ""},
+		{"own bot id is never forwarded", slackevents.MessageEvent{Channel: "C1", User: "UELSE", BotID: "BSELF", Text: "x", TimeStamp: "1.1"}, []string{"BSELF"}, false, "", ""},
+		{"own bot user id is never forwarded", slackevents.MessageEvent{Channel: "C1", User: "UBOTTEST", BotID: "BOTHER", Text: "x", TimeStamp: "1.1"}, []string{"UBOTTEST"}, false, "", ""},
+		{"other subtype of a listed bot is dropped", slackevents.MessageEvent{Channel: "C1", User: "UALERT", BotID: "B1", SubType: "message_changed", Text: "x", TimeStamp: "1.1"}, []string{"B1"}, false, "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a, handler := newTestAdapter()
+			a.observeChannels = map[string]bool{"C1": true}
+			a.msgDedup = newSlackMsgDedup(8)
+			a.botUserID, a.botID = "UBOTTEST", "BSELF"
+			a.observeBots = map[string]bool{}
+			for _, id := range c.listed {
+				a.observeBots[id] = true
+			}
+
+			ev := c.ev
+			a.handleMessage(t.Context(), &ev, "", nil)
+
+			if !c.forward {
+				if handler.count() != 0 {
+					t.Fatalf("expected the message to be dropped, got %d forwarded", handler.count())
+				}
+				return
+			}
+			if handler.count() != 1 {
+				t.Fatalf("expected the message to be forwarded, got %d", handler.count())
+			}
+			msg := handler.last()
+			if msg.PlatformContext.EventKind != pb.PlatformContext_EVENT_KIND_OBSERVED {
+				t.Errorf("expected EventKind=EVENT_KIND_OBSERVED, got %v", msg.PlatformContext.EventKind)
+			}
+			if msg.PlatformContext.ThreadId != c.ev.TimeStamp {
+				t.Errorf("expected the message threaded under itself (%q), got %q", c.ev.TimeStamp, msg.PlatformContext.ThreadId)
+			}
+			if msg.User.Id != c.wantID {
+				t.Errorf("expected User.Id %q, got %q", c.wantID, msg.User.Id)
+			}
+			if msg.User.Username != c.wantName {
+				t.Errorf("expected User.Username %q, got %q", c.wantName, msg.User.Username)
+			}
+		})
+	}
+}
+
 func TestHandleMessage_ChannelThreadReplyProcessed(t *testing.T) {
 	a, handler := newTestAdapter()
 	a.botUserID = "UBOTTEST"

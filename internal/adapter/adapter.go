@@ -149,6 +149,11 @@ type Config struct {
 	// message from any channel the bot is in, as an observed message.
 	MentionUserIDs []string
 
+	// ObserveBotIDs lists bot ids (B…) or bot user ids (U…) whose top-level
+	// messages in an observe channel are forwarded. The adapter's own bot is
+	// never forwarded.
+	ObserveBotIDs []string
+
 	// JoinObservedChannels makes the adapter join every public channel in
 	// ObserveChannelIDs at startup.
 	JoinObservedChannels bool

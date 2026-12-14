@@ -181,6 +181,9 @@ type SlackAdapterConfig struct {
 	// MentionUserIDs lists user IDs whose mention forwards a top-level message
 	// from any channel the bot is in, as if the channel were observed.
 	MentionUserIDs []string `json:"mention_user_ids,omitempty"`
+	// ObserveBotIDs lists bot ids (B…) or bot user ids (U…) whose top-level
+	// messages in an observe channel are forwarded instead of being dropped.
+	ObserveBotIDs []string `json:"observe_bot_ids,omitempty"`
 	// JoinObservedChannels makes the adapter join every public channel in
 	// ObserveChannelIDs at startup. Off by default.
 	JoinObservedChannels *bool `json:"join_observed_channels,omitempty"`
@@ -303,6 +306,7 @@ func Load() (*Config, error) {
 		AllowedUserIDs:      cfg.Slack.AdapterConfig.AllowedUserIDs,
 		ObserveChannelIDs:   cfg.Slack.AdapterConfig.ObserveChannelIDs,
 		MentionUserIDs:      cfg.Slack.AdapterConfig.MentionUserIDs,
+		ObserveBotIDs:       cfg.Slack.AdapterConfig.ObserveBotIDs,
 		JoinObservedChannels: cfg.Slack.AdapterConfig.JoinObservedChannels != nil &&
 			*cfg.Slack.AdapterConfig.JoinObservedChannels,
 		RateLimit: adapter.RateLimitConfig{

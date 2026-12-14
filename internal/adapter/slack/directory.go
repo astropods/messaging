@@ -3,6 +3,7 @@ package slack
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/slack-go/slack"
@@ -36,7 +37,7 @@ func newSlackDirectory(client *slack.Client) *slackDirectory {
 // userName returns a display name for a Slack user id, or "" when it cannot be
 // resolved. Callers fall back to the raw id.
 func (d *slackDirectory) userName(ctx context.Context, userID string) string {
-	if d == nil || d.client == nil || userID == "" {
+	if d == nil || d.client == nil || userID == "" || strings.HasPrefix(userID, "B") {
 		return ""
 	}
 	if name, ok := d.lookup(d.users, userID); ok {
