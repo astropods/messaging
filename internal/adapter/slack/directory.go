@@ -21,14 +21,21 @@ type slackDirectory struct {
 	client *slack.Client
 
 	mu       sync.Mutex
-	users    map[string]string
+	users    map[string]slackUser
 	channels map[string]string
+}
+
+// slackUser is what users.info gives for a sender. email needs the
+// users:read.email scope and is empty without it.
+type slackUser struct {
+	name  string
+	email string
 }
 
 func newSlackDirectory(client *slack.Client) *slackDirectory {
 	return &slackDirectory{
 		client:   client,
-		users:    make(map[string]string),
+		users:    make(map[string]slackUser),
 		channels: make(map[string]string),
 	}
 }
@@ -36,22 +43,28 @@ func newSlackDirectory(client *slack.Client) *slackDirectory {
 // userName returns a display name for a Slack user id, or "" when it cannot be
 // resolved. Callers fall back to the raw id.
 func (d *slackDirectory) userName(ctx context.Context, userID string) string {
+	return d.user(ctx, userID).name
+}
+
+// user resolves a Slack user id to its name and email, empty when it cannot be
+// resolved.
+func (d *slackDirectory) user(ctx context.Context, userID string) slackUser {
 	if d == nil || d.client == nil || userID == "" {
-		return ""
+		return slackUser{}
 	}
-	if name, ok := d.lookup(d.users, userID); ok {
-		return name
+	if u, ok := cacheGet(d, d.users, userID); ok {
+		return u
 	}
-	name := ""
-	user, err := d.client.GetUserInfoContext(ctx, userID)
+	var u slackUser
+	info, err := d.client.GetUserInfoContext(ctx, userID)
 	if err != nil {
 		slog.Debug("[Slack] users.info failed; falling back to the raw id",
 			"user_id", userID, "err", err)
-	} else if user != nil {
-		name = firstNonEmpty(user.RealName, user.Profile.DisplayName, user.Name)
+	} else if info != nil {
+		u = slackUser{name: firstNonEmpty(info.RealName, info.Profile.DisplayName, info.Name), email: info.Profile.Email}
 	}
-	d.store(d.users, userID, name)
-	return name
+	cachePut(d, d.users, userID, u)
+	return u
 }
 
 // channelName returns a channel name without the leading '#', or "" when it
@@ -60,7 +73,7 @@ func (d *slackDirectory) channelName(ctx context.Context, channelID string) stri
 	if d == nil || d.client == nil || channelID == "" {
 		return ""
 	}
-	if name, ok := d.lookup(d.channels, channelID); ok {
+	if name, ok := cacheGet(d, d.channels, channelID); ok {
 		return name
 	}
 	name := ""
@@ -73,24 +86,24 @@ func (d *slackDirectory) channelName(ctx context.Context, channelID string) stri
 	} else if ch != nil {
 		name = ch.Name
 	}
-	d.store(d.channels, channelID, name)
+	cachePut(d, d.channels, channelID, name)
 	return name
 }
 
-func (d *slackDirectory) lookup(m map[string]string, key string) (string, bool) {
+func cacheGet[V any](d *slackDirectory, m map[string]V, key string) (V, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	name, ok := m[key]
-	return name, ok
+	v, ok := m[key]
+	return v, ok
 }
 
-func (d *slackDirectory) store(m map[string]string, key, name string) {
+func cachePut[V any](d *slackDirectory, m map[string]V, key string, v V) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(m) >= maxDirectoryEntries {
 		clear(m)
 	}
-	m[key] = name
+	m[key] = v
 }
 
 func firstNonEmpty(values ...string) string {

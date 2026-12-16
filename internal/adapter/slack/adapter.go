@@ -170,8 +170,14 @@ func (a *SlackAdapter) dispatch(ctx context.Context, msg *pb.Message, teamID str
 		msg.User.Id = canonicalUserID(result, msg.User.Id)
 	}
 	// Keyed on PlatformContext.UserId: msg.User.Id may now be the Astro user ID.
-	if msg != nil && msg.User != nil && msg.User.Username == "" && msg.PlatformContext != nil {
-		msg.User.Username = a.directory.userName(ctx, msg.PlatformContext.UserId)
+	if msg != nil && msg.User != nil && msg.PlatformContext != nil && (msg.User.Username == "" || msg.User.Email == "") {
+		sender := a.directory.user(ctx, msg.PlatformContext.UserId)
+		if msg.User.Username == "" {
+			msg.User.Username = sender.name
+		}
+		if msg.User.Email == "" {
+			msg.User.Email = sender.email
+		}
 	}
 	if a.msgHandler == nil {
 		return nil

@@ -379,9 +379,10 @@ Uses PyPA trusted publishing — no token storage required.
 2. Enable **Socket Mode** and generate an app-level token (`connections:write` scope)
 3. Add bot token scopes: `chat:write`, `channels:history`, `groups:history`, `im:history`, `app_mentions:read`
 4. Subscribe to events: `message.channels`, `message.groups`, `message.im`, `app_mention`
-5. For `actionable_reactions`, also add the `reactions:read` scope and subscribe to `reaction_added` and `reaction_removed`
-6. For Slack's Stop button, turn on the agent experience on the app's **Agents** page, which adds `assistant:write`, and subscribe to `agent_session_stopped`. An app on the outdated experience shows no Stop button
-7. Install to workspace
+5. To give the agent the sender's name in `user.username` and name channels, add `users:read` and `channels:read`. To give it the sender's email in `user.email`, also add `users:read.email`. Without them, those fields stay empty
+6. For `actionable_reactions`, also add the `reactions:read` scope and subscribe to `reaction_added` and `reaction_removed`
+7. For Slack's Stop button, turn on the agent experience on the app's **Agents** page, which adds `assistant:write`, and subscribe to `agent_session_stopped`. An app on the outdated experience shows no Stop button
+8. Install to workspace
 
 ### Observe channels
 
