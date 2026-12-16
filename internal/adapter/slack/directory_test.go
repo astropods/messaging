@@ -21,7 +21,7 @@ func directoryServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
 	mux.HandleFunc("/users.info", func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"user":{"id":"U1","name":"ada","real_name":"Ada Lovelace","profile":{"display_name":"Ada"}}}`))
+		_, _ = w.Write([]byte(`{"ok":true,"user":{"id":"U1","name":"ada","real_name":"Ada Lovelace","profile":{"display_name":"Ada","email":"ada@example.com"}}}`))
 	})
 	mux.HandleFunc("/conversations.info", func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -223,7 +223,7 @@ func TestDispatch_DoesNotLookUpADeniedSender(t *testing.T) {
 	}
 }
 
-// Slash commands and reactions arrive with a username already set.
+// Slash commands and reactions arrive with a username already set, but no email.
 func TestDispatch_KeepsAUsernameTheEventCarried(t *testing.T) {
 	var calls atomic.Int32
 	srv := directoryServer(t, &calls)
@@ -240,8 +240,45 @@ func TestDispatch_KeepsAUsernameTheEventCarried(t *testing.T) {
 	if got := handler.last().User.Username; got != "ada" {
 		t.Errorf("Username = %q, want the event's own ada", got)
 	}
-	if calls.Load() != 0 {
-		t.Errorf("expected no users.info call, got %d", calls.Load())
+	if got := handler.last().User.Email; got != "ada@example.com" {
+		t.Errorf("Email = %q, want ada@example.com looked up: the event carries a name but no email", got)
+	}
+}
+
+func TestDispatch_GivesTheSendersEmail(t *testing.T) {
+	var calls atomic.Int32
+	srv := directoryServer(t, &calls)
+	a, handler := newTestAdapter()
+	a.client = slacklib.New("xoxb-fake", slacklib.OptionAPIURL(srv.URL+"/"))
+	a.directory = newSlackDirectory(a.client)
+	setFakeAIClient(a, srv)
+
+	a.handleMessage(t.Context(), &slackevents.MessageEvent{
+		Channel: "C1", User: "U1", Text: "hello", TimeStamp: "2.0001", ThreadTimeStamp: "1.0001",
+	}, "T1", nil)
+
+	msg := handler.last()
+	if msg == nil {
+		t.Fatal("expected a dispatched message")
+	}
+	if msg.User.Email != "ada@example.com" {
+		t.Errorf("Email = %q, want ada@example.com from users.info", msg.User.Email)
+	}
+}
+
+func TestDirectory_GivesNoEmailWithoutTheEmailScope(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/users.info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"user":{"id":"U1","name":"ada","real_name":"Ada Lovelace","profile":{"display_name":"Ada"}}}`))
+	})
+	mux.HandleFunc("/", jsonOK)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	d := newSlackDirectory(slacklib.New("xoxb-fake", slacklib.OptionAPIURL(srv.URL+"/")))
+
+	if got := d.user(t.Context(), "U1"); got.name != "Ada Lovelace" || got.email != "" {
+		t.Errorf("user = %+v, want the name and no email: Slack omits profile.email without users:read.email", got)
 	}
 }
 
