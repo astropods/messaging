@@ -184,3 +184,55 @@ func TestAgentCoreTransport_UnreachableRuntimeIsAttributable(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentCoreTransport_ReadyFollowsThePingContract(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		closed bool
+		want   bool
+	}{
+		{name: "agent serving", status: http.StatusOK, want: true},
+		{name: "agent unhealthy", status: http.StatusServiceUnavailable, want: false},
+		{name: "agent not listening yet", closed: true, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/ping" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(tt.status)
+			}))
+			if tt.closed {
+				ts.Close()
+			} else {
+				t.Cleanup(ts.Close)
+			}
+
+			srv, _ := newTestServer(t, "web")
+			tx := NewAgentCoreTransport(srv, NewHTTPInvoker(ts.URL))
+			if got := tx.AgentConnected(); got != tt.want {
+				t.Fatalf("AgentConnected() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAgentCoreTransport_ReadyWithoutAnAgentStream(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	srv, _ := newTestServer(t, "web")
+	tx := NewAgentCoreTransport(srv, NewHTTPInvoker(ts.URL))
+	if srv.AgentConnected() {
+		t.Fatal("precondition: no agent stream should be registered")
+	}
+	if !tx.AgentConnected() {
+		t.Fatal("AgentConnected() = false for a serving runtime")
+	}
+}

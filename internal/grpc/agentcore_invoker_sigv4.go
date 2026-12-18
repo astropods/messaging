@@ -39,6 +39,9 @@ type sigv4Invoker struct {
 
 func (s *sigv4Invoker) Describe() string { return "sigv4:" + s.arn }
 
+// AgentCore has no health call: any probe is an invoke, which starts a session.
+func (s *sigv4Invoker) Ready(context.Context) bool { return true }
+
 // NewSigV4Invoker builds the signed AWS backend for a runtime ARN. It loads the
 // default AWS config (env/shared-profile/instance role) once; region falls back
 // to the config chain if empty. Returns an error if AWS config can't be loaded.

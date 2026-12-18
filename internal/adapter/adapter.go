@@ -43,7 +43,7 @@ func StagedImage(file *pb.Attachment) *pb.Attachment {
 // conversation's stream ended".
 const AgentStreamID = "agent-stream"
 
-// AgentReadiness reports whether an agent has registered its stream.
+// AgentReadiness reports whether a send would reach the agent.
 type AgentReadiness func() bool
 
 // Adapter is the interface that all platform adapters must implement
