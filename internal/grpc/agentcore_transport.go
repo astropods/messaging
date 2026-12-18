@@ -35,6 +35,8 @@ type AgentInvoker interface {
 	// Invoke sends one turn and returns the runtime's SSE stream. The caller
 	// closes the returned ReadCloser.
 	Invoke(ctx context.Context, sessionID string, payload []byte) (io.ReadCloser, error)
+	// Ready reports whether a turn sent now would reach the runtime.
+	Ready(ctx context.Context) bool
 	// Describe returns a short human label for logs (e.g. "http:http://localhost:8080").
 	Describe() string
 }
@@ -86,6 +88,19 @@ func (h *httpInvoker) Invoke(ctx context.Context, sessionID string, payload []by
 	return resp.Body, nil
 }
 
+func (h *httpInvoker) Ready(ctx context.Context) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.endpoint+"/ping", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 // invocationEvent is one decoded SSE `data:` line on the /invocations wire.
 type invocationEvent struct {
 	Type    string `json:"type"`
@@ -106,6 +121,16 @@ type invocationRequest struct {
 // The Server is reused for its routeAgentResponse/cache wiring.
 func NewAgentCoreTransport(server *Server, invoker AgentInvoker) *AgentCoreTransport {
 	return &AgentCoreTransport{server: server, invoker: invoker}
+}
+
+// The probe runs inside the client's readiness request.
+const readyProbeTimeout = 2 * time.Second
+
+// AgentConnected matches adapter.AgentReadiness; with no stream to observe, it asks the runtime.
+func (t *AgentCoreTransport) AgentConnected() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), readyProbeTimeout)
+	defer cancel()
+	return t.invoker.Ready(ctx)
 }
 
 // NewHTTPInvoker builds the local, unsigned backend against a runtime base URL

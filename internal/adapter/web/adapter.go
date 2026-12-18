@@ -612,8 +612,8 @@ func (a *WebAdapter) SetAgentConfigStore(s *store.AgentConfigStore) {
 	}
 }
 
-// SetAgentReadiness wires the check for a registered agent stream. Unset, the
-// readiness endpoint reports connected.
+// SetAgentReadiness wires the check that a send would reach the agent. Unset,
+// the readiness endpoint reports connected.
 func (a *WebAdapter) SetAgentReadiness(fn adapter.AgentReadiness) {
 	a.agentReadiness = fn
 	if a.handlers != nil {
