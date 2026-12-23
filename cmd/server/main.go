@@ -252,6 +252,7 @@ func main() {
 		// agentcore): invoke the AgentCore Runtime per turn and stream the reply
 		// back through the same response-routing path.
 		messageHandler := grpcServer.HandleIncomingMessage
+		agentReady := grpcServer.AgentConnected
 		if cfg.IsAgentCore() {
 			// Pick the invoke backend from the deploy target. "aws" signs
 			// InvokeAgentRuntime against the runtime ARN; any other value uses
@@ -278,6 +279,7 @@ func main() {
 			}
 			acTransport := grpc.NewAgentCoreTransport(grpcServer, invoker)
 			messageHandler = acTransport.HandleIncomingMessage
+			agentReady = acTransport.AgentConnected
 			slog.Info("Agent transport: AgentCore invoke-per-turn", "backend", invoker.Describe())
 		}
 
@@ -291,7 +293,7 @@ func main() {
 			// Wire audio forwarder for adapters that support it
 			if wa, ok := adpt.(*web.WebAdapter); ok {
 				wa.SetAudioForwarder(grpcServer)
-				wa.SetAgentReadiness(grpcServer.AgentConnected)
+				wa.SetAgentReadiness(agentReady)
 				slog.Info("Registered audio forwarder for adapter", "adapter", name)
 			}
 		}

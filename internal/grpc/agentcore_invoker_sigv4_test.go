@@ -96,3 +96,14 @@ func TestRuntimeSessionID_DeterministicAnd1to1(t *testing.T) {
 		t.Error("collision between distinct conversation ids")
 	}
 }
+
+func TestSigV4Invoker_ReadyWithoutInvoking(t *testing.T) {
+	api := &fakeInvokeAPI{}
+	inv := &sigv4Invoker{api: api, arn: "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/x"}
+	if !inv.Ready(context.Background()) {
+		t.Fatal("Ready() = false, want true")
+	}
+	if api.last != nil {
+		t.Fatal("Ready() invoked the runtime, which would start a session")
+	}
+}
