@@ -1,0 +1,31 @@
+# Summary
+
+A room task that a governance policy creates carries `origin`, the exact values the policy's firing saw. The overseer sends it in the task's `data` part, beside `room_task_id` and `inputs`. `meshTask` now returns it, but only on a task the account's overseer sent.
+
+```ts
+const task = meshTask(message);
+if (task?.origin?.kind === 'policy') {
+  const { policy, subject, trigger, window, evaluation_set } = task.origin;
+}
+```
+
+`onBehalfOf.kind` can now be `policy`, and its `id` is then the policy's id.
+
+# Design
+
+`meshTask` returns `origin` only when `platformData.mesh_from` is `<account id>/overseer`. Any other sender gets `origin` left undefined, even if its data part has one.
+
+- The broker sets `mesh_from` from the credential the sender signed in with, and only the overseer's is named `overseer`.
+- The account comes from `mesh_to`, which the overseer always addresses as `<account id>/<deployment id>`. The broker refuses sends across accounts, so that account is the agent's own. Any other `mesh_to` fails closed.
+
+`origin` keeps the overseer's snake_case keys. `trigger` keeps the policy's own shape. `policy.run_id` is a string, because the run id can pass 2^53. `TaskOrigin` is a union with one member today, `PolicyOrigin`. Code should read `kind` before the other keys, since another creator may add its own kind later.
+
+# Limitations
+
+- Only `origin` is checked against the sender. `roomTaskId`, `inputs`, and `onBehalfOf` come from whoever sent the task, as before. Check `mesh_from` before trusting them.
+- An agent that parses `mesh_data` itself gets no check.
+- The Python SDK's `mesh_task` doesn't return `origin` yet.
+
+# Migration
+
+None. `origin` is new, and every other field reads as before.
