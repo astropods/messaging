@@ -24,6 +24,8 @@ Both SDKs run the same check. They return `origin` only when `platformData.mesh_
 - The broker sets `mesh_from` from the credential the sender signed in with, and only the overseer's is named `overseer`.
 - The account comes from `mesh_to`, which the overseer always addresses as `<account id>/<deployment id>`. The broker refuses sends across accounts, so that account is the agent's own. Any other `mesh_to` fails closed.
 
+This doesn't block tasks that agents create. The overseer delivers every room task to its agent, whoever created it: a member, an observer, a judge, a policy, or an agent through the room API. The check drops `origin` only from a task one agent sends straight to another over the mesh, skipping the room. Today only a policy writes `origin`, so a task an agent creates arrives without one.
+
 `origin` keeps the overseer's snake_case keys. `trigger` keeps the policy's own shape. `policy.run_id` is a string, because the run id can pass 2^53. In Node, `TaskOrigin` is a union with one member today, `PolicyOrigin`. In Python, `origin` is a plain dict, like `on_behalf_of`. Code should read `kind` before the other keys, since another creator may add its own kind later.
 
 # Limitations
