@@ -105,18 +105,39 @@ class MeshTask:
     room_task_id: Optional[str]
     inputs: List[RoomTaskInput]
     on_behalf_of: Optional[dict]
+    # What created the task, with the keys as the overseer sends them. Read
+    # "kind" first: another creator may add its own. Set only on a task the
+    # account's overseer sent.
+    origin: Optional[dict] = None
+
+
+# The broker sets mesh_from from the sender's credential, and only the
+# overseer's is named "overseer". It refuses sends across accounts, so the
+# account in mesh_to, which the overseer always names, is this agent's own.
+def _from_overseer(data: dict) -> bool:
+    account = data.get("mesh_to", "").split("/")[0]
+    return bool(account) and data.get("mesh_from") == f"{account}/overseer"
 
 
 def mesh_task(message: Any) -> Optional[MeshTask]:
-    """The room task details the overseer sends with a mesh task, or None for a
-    message that did not come from the agent mesh."""
+    """The room task details the overseer sends with a mesh task: the room task
+    ID, its input documents, who asked, and what created it. None for a message
+    that did not come from the agent mesh.
+
+    Only origin is checked against the sender: it is set only when the
+    account's overseer sent the task. room_task_id, inputs, and on_behalf_of
+    come from whoever sent it, so check platform_data["mesh_from"] before
+    trusting them."""
     if getattr(message, "platform", "") != "mesh":
         return None
     data = dict(message.platform_context.platform_data)
     task = MeshTask(room_task_id=None, inputs=[], on_behalf_of=None)
+    trusted = _from_overseer(data)
     try:
         for part in json.loads(data.get("mesh_data", "[]")):
             task.room_task_id = part.get("room_task_id") or task.room_task_id
+            if trusted and part.get("origin"):
+                task.origin = part["origin"]
             for item in part.get("inputs", []):
                 task.inputs.append(RoomTaskInput(id=item.get("id", ""), name=item.get("name", ""), content_type=item.get("content_type", "")))
         metadata = json.loads(data.get("mesh_metadata", "{}"))

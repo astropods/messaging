@@ -29,3 +29,40 @@ describe('meshTask', () => {
     expect(meshTask(message('mesh', {}))).toEqual({ inputs: [] });
   });
 });
+
+describe('meshTask origin', () => {
+  const origin = {
+    kind: 'policy',
+    policy: { id: 'pol_1', name: 'PII leaks', version: 3, run_id: '9007199254740993' },
+    subject: { entity: 'agent', id: 'dep_9', name: 'sasbot' },
+    trigger: { kind: 'agent_eval_count', evaluator: 'exposed_pii', comparison: 'above', threshold: 0, hours: 24 },
+    window: { start_at: '2026-12-16T10:00:00.412Z', end_at: '2026-12-17T10:00:00.412Z' },
+    evaluation_set: 'preset/default-evaluation',
+  };
+
+  function policyTask(from: string): Message {
+    return message('mesh', {
+      mesh_from: from,
+      mesh_to: 'acct_1/dep_1',
+      mesh_data: JSON.stringify([{ room_task_id: 'rt_1', inputs: [], chain: [], origin }]),
+      mesh_metadata: '{"on_behalf_of":{"kind":"policy","id":"pol_1"},"room_task_id":"rt_1"}',
+    });
+  }
+
+  it("reads the origin of a task the account's overseer sent", () => {
+    expect(meshTask(policyTask('acct_1/overseer'))).toEqual({
+      roomTaskId: 'rt_1',
+      inputs: [],
+      onBehalfOf: { kind: 'policy', id: 'pol_1' },
+      origin,
+    });
+  });
+
+  it('leaves out the origin of the same task from another agent', () => {
+    expect(meshTask(policyTask('acct_1/dep_2'))).not.toHaveProperty('origin');
+  });
+
+  it("leaves out the origin of the same task from another account's overseer", () => {
+    expect(meshTask(policyTask('acct_2/overseer'))).not.toHaveProperty('origin');
+  });
+});
