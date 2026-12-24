@@ -1,6 +1,6 @@
 # Summary
 
-A room task that a governance policy creates carries `origin`, the exact values the policy's firing saw. The overseer sends it in the task's `data` part, beside `room_task_id` and `inputs`. `meshTask` now returns it, but only on a task the account's overseer sent.
+A room task that a governance policy creates carries `origin`, the exact values the policy's firing saw. The overseer sends it in the task's `data` part, beside `room_task_id` and `inputs`. Node's `meshTask` and Python's `mesh_task` now return it, but only on a task the account's overseer sent.
 
 ```ts
 const task = meshTask(message);
@@ -9,22 +9,27 @@ if (task?.origin?.kind === 'policy') {
 }
 ```
 
+```python
+task = mesh_task(message)
+if task and task.origin and task.origin["kind"] == "policy":
+    policy, subject = task.origin["policy"], task.origin["subject"]
+```
+
 `onBehalfOf.kind` can now be `policy`, and its `id` is then the policy's id.
 
 # Design
 
-`meshTask` returns `origin` only when `platformData.mesh_from` is `<account id>/overseer`. Any other sender gets `origin` left undefined, even if its data part has one.
+Both SDKs run the same check. They return `origin` only when `platformData.mesh_from` is `<account id>/overseer`. Any other sender gets no `origin`, even if its data part has one: Node leaves it undefined, and Python leaves it `None`.
 
 - The broker sets `mesh_from` from the credential the sender signed in with, and only the overseer's is named `overseer`.
 - The account comes from `mesh_to`, which the overseer always addresses as `<account id>/<deployment id>`. The broker refuses sends across accounts, so that account is the agent's own. Any other `mesh_to` fails closed.
 
-`origin` keeps the overseer's snake_case keys. `trigger` keeps the policy's own shape. `policy.run_id` is a string, because the run id can pass 2^53. `TaskOrigin` is a union with one member today, `PolicyOrigin`. Code should read `kind` before the other keys, since another creator may add its own kind later.
+`origin` keeps the overseer's snake_case keys. `trigger` keeps the policy's own shape. `policy.run_id` is a string, because the run id can pass 2^53. In Node, `TaskOrigin` is a union with one member today, `PolicyOrigin`. In Python, `origin` is a plain dict, like `on_behalf_of`. Code should read `kind` before the other keys, since another creator may add its own kind later.
 
 # Limitations
 
-- Only `origin` is checked against the sender. `roomTaskId`, `inputs`, and `onBehalfOf` come from whoever sent the task, as before. Check `mesh_from` before trusting them.
+- Only `origin` is checked against the sender. The room task id, inputs, and on-behalf-of come from whoever sent the task, as before. Check `mesh_from` before trusting them.
 - An agent that parses `mesh_data` itself gets no check.
-- The Python SDK's `mesh_task` doesn't return `origin` yet.
 
 # Migration
 
