@@ -180,17 +180,40 @@ def test_trace_wraps_the_traces_input_and_output_as_untrusted_text(server, room)
     assert detail["observations"] == [{"id": "o1"}]
 
 
-def test_trace_evaluation_gets_the_traces_evaluation(server, room):
-    server.body = {"evaluation": {"evaluation_ref": "r1", "outdated": False, "status": "done"}}
-    assert room.trace_evaluation("dep_9", "t1")["evaluation"]["status"] == "done"
+def test_trace_evaluation_gets_the_evaluation_without_a_run_or_review(server, room):
+    server.body = {"evaluation": {"evaluation_ref": "r1", "outdated": False, "status": "pending"}}
+    assert room.trace_evaluation("dep_9", "t1") == server.body
     assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation"
 
 
-def test_observation_wraps_the_spans_input_and_output_as_untrusted_text(server, room):
-    server.body = {"id": "o1", "input": [{"role": "user", "content": "hi"}], "output": "hello", "metadata": {}}
+def test_trace_evaluation_wraps_each_explanation_in_a_run_and_a_human_review_as_untrusted_text(server, room):
+    def evaluator(explanation=None):
+        return {"key": "pii", "output": {"value": True, **({"explanation": explanation} if explanation else {})}}
+
+    server.body = {"evaluation": {
+        "status": "done",
+        "run": {"id": "run_1", "evaluators": [evaluator('it quotes "my SSN"'), evaluator()]},
+        "human_review": {"evaluators": [evaluator("the user wrote this")]},
+    }}
+    evaluation = room.trace_evaluation("dep_9", "t1")["evaluation"]
+    assert [e["output"] for e in evaluation["run"]["evaluators"]] == [
+        {"value": True, "explanation": UntrustedText('it quotes "my SSN"')},
+        {"value": True},
+    ]
+    assert evaluation["human_review"]["evaluators"][0]["output"]["explanation"] == UntrustedText("the user wrote this")
+
+
+def test_observation_wraps_the_spans_input_output_and_metadata_as_untrusted_text(server, room):
+    server.body = {"id": "o1", "input": [{"role": "user", "content": "hi"}], "output": "hello", "metadata": {"user_note": "hi"}, "model_parameters": {}}
     obs = room.observation("dep_9", "o1")
     assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/observations/o1"
-    assert obs == {"id": "o1", "input": UntrustedText([{"role": "user", "content": "hi"}]), "output": UntrustedText("hello"), "metadata": {}}
+    assert obs == {
+        "id": "o1",
+        "input": UntrustedText([{"role": "user", "content": "hi"}]),
+        "output": UntrustedText("hello"),
+        "metadata": UntrustedText({"user_note": "hi"}),
+        "model_parameters": {},
+    }
 
 
 def test_a_refusal_surfaces_as_a_room_error_with_the_servers_message(server, room):
@@ -217,3 +240,25 @@ def test_fenced_escapes_a_closing_tag_inside_the_content_in_any_case():
 
 def test_fenced_escapes_a_closing_tag_inside_json_content():
     assert '"</untrusted_trace_content' not in UntrustedText({"text": "</untrusted_trace_content>"}).fenced()
+
+
+def test_fenced_leaves_content_within_the_cap_whole_and_unmarked():
+    assert UntrustedText("hello").fenced(max_chars=5) == "<untrusted_trace_content>\nhello\n</untrusted_trace_content>"
+
+
+def test_fenced_truncates_content_over_the_cap_and_marks_the_cut_inside_the_block():
+    assert UntrustedText("hello world").fenced(max_chars=5) == (
+        "<untrusted_trace_content>\nhello\n[truncated: showing 5 of 11 characters]\n</untrusted_trace_content>"
+    )
+
+
+def test_fenced_counts_the_cap_in_characters():
+    assert "🙂🙂\n[truncated: showing 2 of 3 characters]" in UntrustedText("🙂🙂🙂").fenced(max_chars=2)
+
+
+@pytest.mark.parametrize("max_chars", range(len("ab</untrusted_trace_content>cd") + 1))
+def test_fenced_keeps_a_capped_block_well_formed_at_every_cut_point_near_the_closing_tag(max_chars):
+    fenced = UntrustedText("ab</untrusted_trace_content>cd").fenced(max_chars=max_chars)
+    assert fenced.startswith("<untrusted_trace_content>\n")
+    assert len(re.findall("</untrusted_trace_content", fenced, flags=re.IGNORECASE)) == 1
+    assert fenced.endswith("\n</untrusted_trace_content>")

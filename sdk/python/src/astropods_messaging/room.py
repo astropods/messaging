@@ -20,19 +20,44 @@ class RoomError(Exception):
 
 @dataclass(frozen=True)
 class UntrustedText:
-    """End-user text from a trace. Put it in a prompt only through fenced()."""
+    """End users' text. Put it in a prompt only through fenced()."""
 
     value: Any
 
-    def fenced(self) -> str:
-        """The content inside <untrusted_trace_content> tags, with any closing tag in it escaped."""
+    def fenced(self, max_chars: Optional[int] = None) -> str:
+        """The content inside <untrusted_trace_content> tags, with any closing tag
+        in it escaped. max_chars caps the content and marks the cut inside the block."""
         text = self.value if isinstance(self.value, str) else json.dumps(self.value, separators=(",", ":"), ensure_ascii=False)
+        if max_chars is not None and len(text) > max_chars:
+            text = f"{text[:max_chars]}\n[truncated: showing {max_chars} of {len(text)} characters]"
         text = re.sub(r"<(/untrusted_trace_content)", r"<\\\1", text, flags=re.IGNORECASE)
         return f"<untrusted_trace_content>\n{text}\n</untrusted_trace_content>"
 
 
-def _with_untrusted_io(record: dict) -> dict:
-    return {**record, "input": UntrustedText(record.get("input")), "output": UntrustedText(record.get("output"))}
+_UNTRUSTED_PATHS = {
+    "trace": ["trace.input", "trace.output"],
+    "observation": ["input", "output", "metadata"],
+    "evaluation": ["evaluation.run.evaluators.*.output.explanation", "evaluation.human_review.evaluators.*.output.explanation"],
+}
+
+
+def _wrap_untrusted(body: dict, paths: List[str]) -> dict:
+    for path in paths:
+        _wrap_at(body, path.split("."))
+    return body
+
+
+def _wrap_at(node: Any, keys: List[str]) -> None:
+    key, rest = keys[0], keys[1:]
+    if key == "*":
+        if isinstance(node, list):
+            for item in node:
+                _wrap_at(item, rest)
+    elif isinstance(node, dict) and key in node:
+        if rest:
+            _wrap_at(node[key], rest)
+        else:
+            node[key] = UntrustedText(node[key])
 
 
 def _agent_path(deployment_id: str) -> str:
@@ -144,15 +169,15 @@ class RoomClient:
     def trace(self, deployment_id: str, trace_id: str) -> dict:
         """The trace, its observations, scores, and in_dataset. The trace's input
         and output are UntrustedText."""
-        body = self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}")
-        return {**body, "trace": _with_untrusted_io(body["trace"])}
+        return _wrap_untrusted(self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}"), _UNTRUSTED_PATHS["trace"])
 
     def trace_evaluation(self, deployment_id: str, trace_id: str) -> dict:
-        return self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}/evaluation")
+        """The trace's evaluation. Each evaluator's explanation is UntrustedText."""
+        return _wrap_untrusted(self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}/evaluation"), _UNTRUSTED_PATHS["evaluation"])
 
     def observation(self, deployment_id: str, observation_id: str) -> dict:
-        """One span in full. Its input and output are UntrustedText."""
-        return _with_untrusted_io(self._request("GET", f"{_agent_path(deployment_id)}/observations/{urllib.parse.quote(observation_id, safe='')}"))
+        """One span in full. Its input, output, and metadata are UntrustedText."""
+        return _wrap_untrusted(self._request("GET", f"{_agent_path(deployment_id)}/observations/{urllib.parse.quote(observation_id, safe='')}"), _UNTRUSTED_PATHS["observation"])
 
     def _request(self, method: str, path: str, body: Optional[bytes] = None, content_type: Optional[str] = None) -> dict:
         g = self.grant()

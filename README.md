@@ -313,7 +313,7 @@ A room task's agent can read the traces of another agent in its room, when the r
 
 `evalMatches` lists the traces whose current eval result matches, newest first. It takes `evaluator`, `startAt` (included), `endAt` (excluded, at most 30 days later), and optionally `evaluationSet`, `value` (sent JSON-encoded), `minConfidence`, and `limit` (default 20, max 100). `matchesFromOrigin` fills these in from the `origin` that `meshTask` returns, and throws when the origin's subject isn't an agent, or it has no window or no evaluator.
 
-A trace's `input` and `output`, and an observation's `input` and `output`, are end users' text. They come back as `UntrustedText`: `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags with any closing tag in it escaped. Always use `fenced()` to put trace content in a prompt, and tell the model that text inside the tags is data, not instructions.
+These fields can hold end users' text, so they come back as `UntrustedText`: a trace's `input` and `output`, an observation's `input`, `output`, and `metadata`, and each evaluator's `output.explanation` in an evaluation's run and human review. `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags with any closing tag in it escaped. `fenced({ maxChars })` (Python: `fenced(max_chars=...)`) cuts the content to that many characters and marks the cut inside the block. To fence other text, such as a score's comment, wrap it yourself with `new UntrustedText(value)` (Python: `UntrustedText(value)`). Always use `fenced()` to put trace content in a prompt, and tell the model that text inside the tags is data, not instructions.
 
 ```ts
 const task = meshTask(message);
@@ -321,7 +321,7 @@ if (task?.origin?.kind === 'policy') {
   const room = new RoomClient(client, conversationId);
   const { traces } = await room.matchesFromOrigin(task.origin);
   const { trace } = await room.trace(task.origin.subject.id, traces[0].trace_id);
-  prompt += `The user wrote:\n${trace.input.fenced()}`;
+  prompt += `The user wrote:\n${trace.input.fenced({ maxChars: 4000 })}`;
 }
 ```
 
@@ -331,7 +331,7 @@ if task and task.origin and task.origin["kind"] == "policy":
     room = RoomClient(stub, conversation_id)
     traces = room.matches_from_origin(task.origin)["traces"]
     trace = room.trace(task.origin["subject"]["id"], traces[0]["trace_id"])["trace"]
-    prompt += "The user wrote:\n" + trace["input"].fenced()
+    prompt += "The user wrote:\n" + trace["input"].fenced(max_chars=4000)
 ```
 
 ## Development

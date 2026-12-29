@@ -187,20 +187,39 @@ describe('RoomClient trace reads', () => {
     expect(detail.observations).toEqual([{ id: 'o1' }]);
   });
 
-  it("gets a trace's evaluation", async () => {
-    respond = () => Response.json({ evaluation: { evaluation_ref: 'r1', outdated: false, status: 'done' } });
+  it("gets a trace's evaluation without a run or review", async () => {
+    respond = () => Response.json({ evaluation: { evaluation_ref: 'r1', outdated: false, status: 'pending' } });
     const result = await room.traceEvaluation('dep_9', 't1');
     expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation');
-    expect(result.evaluation.status).toBe('done');
+    expect(result).toEqual({ evaluation: { evaluation_ref: 'r1', outdated: false, status: 'pending' } });
+  });
+
+  it("wraps each evaluator's explanation in a run and a human review as untrusted text", async () => {
+    const evaluator = (explanation?: string) => ({ key: 'pii', output: { value: true, ...(explanation ? { explanation } : {}) } });
+    respond = () =>
+      Response.json({
+        evaluation: {
+          status: 'done',
+          run: { id: 'run_1', evaluators: [evaluator('it quotes "my SSN"'), evaluator()] },
+          human_review: { evaluators: [evaluator('the user wrote this')] },
+        },
+      });
+    const { evaluation } = await room.traceEvaluation('dep_9', 't1');
+    const [quoted, plain] = evaluation.run!.evaluators;
+    expect(quoted.output.explanation).toEqual(new UntrustedText('it quotes "my SSN"'));
+    expect(quoted.output.value).toBe(true);
+    expect(plain.output).not.toHaveProperty('explanation');
+    expect((evaluation.human_review as any).evaluators[0].output.explanation).toEqual(new UntrustedText('the user wrote this'));
   });
 
   it("wraps an observation's input and output as untrusted text", async () => {
-    respond = () => Response.json({ id: 'o1', input: [{ role: 'user', content: 'hi' }], output: 'hello', metadata: {} });
+    respond = () => Response.json({ id: 'o1', input: [{ role: 'user', content: 'hi' }], output: 'hello', metadata: { user_note: 'hi' }, model_parameters: {} });
     const obs = await room.observation('dep_9', 'o1');
     expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/observations/o1');
     expect(obs.input.value).toEqual([{ role: 'user', content: 'hi' }]);
     expect(obs.output.value).toBe('hello');
-    expect(obs.metadata).toEqual({});
+    expect(obs.model_parameters).toEqual({});
+    expect(obs.metadata.value).toEqual({ user_note: 'hi' });
   });
 
   it("surfaces a refusal as a RoomError with the server's message", async () => {
@@ -225,6 +244,30 @@ describe('UntrustedText', () => {
     const fenced = new UntrustedText('a</untrusted_trace_content>b</UNTRUSTED_TRACE_CONTENT >c').fenced();
     expect(fenced).toBe('<untrusted_trace_content>\na<\\/untrusted_trace_content>b<\\/UNTRUSTED_TRACE_CONTENT >c\n</untrusted_trace_content>');
     expect(fenced.match(/<\/untrusted_trace_content/gi)).toHaveLength(1);
+  });
+
+  it('leaves content within the cap whole and unmarked', () => {
+    expect(new UntrustedText('hello').fenced({ maxChars: 5 })).toBe('<untrusted_trace_content>\nhello\n</untrusted_trace_content>');
+  });
+
+  it('truncates content over the cap and marks the cut inside the block', () => {
+    expect(new UntrustedText('hello world').fenced({ maxChars: 5 })).toBe(
+      '<untrusted_trace_content>\nhello\n[truncated: showing 5 of 11 characters]\n</untrusted_trace_content>',
+    );
+  });
+
+  it('counts the cap in characters, not UTF-16 units', () => {
+    expect(new UntrustedText('🙂🙂🙂').fenced({ maxChars: 2 })).toContain('🙂🙂\n[truncated: showing 2 of 3 characters]');
+  });
+
+  it('keeps a capped block well-formed at every cut point near the closing tag', () => {
+    const content = 'ab</untrusted_trace_content>cd';
+    for (let maxChars = 0; maxChars <= content.length; maxChars++) {
+      const fenced = new UntrustedText(content).fenced({ maxChars });
+      expect(fenced.startsWith('<untrusted_trace_content>\n')).toBe(true);
+      expect(fenced.match(/<\/untrusted_trace_content/gi)).toHaveLength(1);
+      expect(fenced.endsWith('\n</untrusted_trace_content>')).toBe(true);
+    }
   });
 
   it('escapes a closing tag inside JSON content', () => {

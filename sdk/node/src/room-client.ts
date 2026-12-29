@@ -21,21 +21,47 @@ export class RoomError extends Error {
   }
 }
 
-/** End-user text from a trace. Put it in a prompt only through `fenced()`. */
+/** End users' text. Put it in a prompt only through `fenced()`. */
 export class UntrustedText {
   constructor(readonly value: unknown) {}
 
-  /** The content inside `<untrusted_trace_content>` tags, with any closing tag in it escaped. */
-  fenced(): string {
-    const text = typeof this.value === 'string' ? this.value : JSON.stringify(this.value ?? null);
+  /**
+   * The content inside `<untrusted_trace_content>` tags, with any closing tag in it escaped.
+   * `maxChars` caps the content and marks the cut inside the block.
+   */
+  fenced({ maxChars }: { maxChars?: number } = {}): string {
+    let text = typeof this.value === 'string' ? this.value : JSON.stringify(this.value ?? null);
+    if (maxChars !== undefined && text.length > maxChars) {
+      const chars = Array.from(text);
+      if (chars.length > maxChars) {
+        text = `${chars.slice(0, maxChars).join('')}\n[truncated: showing ${maxChars} of ${chars.length} characters]`;
+      }
+    }
     return `<untrusted_trace_content>\n${text.replace(/<(\/untrusted_trace_content)/gi, '<\\$1')}\n</untrusted_trace_content>`;
   }
 }
 
-type WithUntrustedIO = Record<string, unknown> & { input: UntrustedText; output: UntrustedText };
+const UNTRUSTED_PATHS = {
+  trace: ['trace.input', 'trace.output'],
+  observation: ['input', 'output', 'metadata'],
+  evaluation: ['evaluation.run.evaluators.*.output.explanation', 'evaluation.human_review.evaluators.*.output.explanation'],
+};
 
-function withUntrustedIO(record: Record<string, unknown>): WithUntrustedIO {
-  return { ...record, input: new UntrustedText(record.input), output: new UntrustedText(record.output) };
+function wrapUntrusted<T>(body: unknown, paths: string[]): T {
+  for (const path of paths) wrapAt(body, path.split('.'));
+  return body as T;
+}
+
+function wrapAt(node: unknown, [key, ...rest]: string[]): void {
+  if (node === null || typeof node !== 'object') return;
+  if (key === '*') {
+    if (Array.isArray(node)) for (const item of node) wrapAt(item, rest);
+    return;
+  }
+  const record = node as Record<string, unknown>;
+  if (!(key in record)) return;
+  if (rest.length) wrapAt(record[key], rest);
+  else record[key] = new UntrustedText(record[key]);
 }
 
 export interface EvalMatchesParams {
@@ -64,7 +90,7 @@ export interface EvalMatch {
 }
 
 export interface TraceDetail {
-  trace: WithUntrustedIO;
+  trace: Record<string, unknown> & { input: UntrustedText; output: UntrustedText };
   /** Spans without input or output: read one with `observation()`. */
   observations: Record<string, unknown>[];
   scores: Record<string, unknown>[];
@@ -86,14 +112,14 @@ export interface TraceEvaluation {
         label: string;
         description: string;
         type: string;
-        output: { value: unknown; confidence?: number | null; explanation?: string; [field: string]: unknown };
+        output: { value: unknown; confidence?: number | null; explanation?: UntrustedText; [field: string]: unknown };
       }[];
     };
     human_review?: Record<string, unknown>;
   };
 }
 
-export type Observation = WithUntrustedIO;
+export type Observation = Record<string, unknown> & { input: UntrustedText; output: UntrustedText; metadata: UntrustedText };
 
 /**
  * Room API calls for the agent mesh task or message a conversation came from.
@@ -178,16 +204,15 @@ export class RoomClient {
   }
 
   async trace(deploymentId: string, traceId: string): Promise<TraceDetail> {
-    const body = await this.request<TraceDetail>('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}`);
-    return { ...body, trace: withUntrustedIO(body.trace) };
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}`), UNTRUSTED_PATHS.trace);
   }
 
   async traceEvaluation(deploymentId: string, traceId: string): Promise<TraceEvaluation> {
-    return this.request('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}/evaluation`);
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}/evaluation`), UNTRUSTED_PATHS.evaluation);
   }
 
   async observation(deploymentId: string, observationId: string): Promise<Observation> {
-    return withUntrustedIO(await this.request('GET', `${agentPath(deploymentId)}/observations/${encodeURIComponent(observationId)}`));
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/observations/${encodeURIComponent(observationId)}`), UNTRUSTED_PATHS.observation);
   }
 
   private async request<T>(method: string, path: string, body?: Uint8Array | string, contentType?: string): Promise<T> {
