@@ -44,7 +44,7 @@ export class UntrustedText {
 const UNTRUSTED_PATHS = {
   trace: ['trace.input', 'trace.output'],
   observation: ['input', 'output', 'metadata'],
-  evaluation: ['evaluation.run.evaluators.*.output.explanation', 'evaluation.human_review.evaluators.*.output.explanation'],
+  evaluation: ['evaluation.run.evaluators.*.explanation'],
 };
 
 function wrapUntrusted<T>(body: unknown, paths: string[]): T {
@@ -78,6 +78,12 @@ export interface EvalMatchesParams {
   limit?: number;
 }
 
+export interface EvalMatches {
+  traces: EvalMatch[];
+  /** More traces matched than `limit`: raise it (max 100) or narrow the window. */
+  truncated: boolean;
+}
+
 export interface EvalMatch {
   trace_id: string;
   trace_timestamp: string;
@@ -85,7 +91,9 @@ export interface EvalMatch {
   /** Null for a review. */
   confidence: number | null;
   source: 'run' | 'review';
+  /** Null for a review. */
   evaluation_run_id: string | null;
+  /** Null for a run. */
   human_review_id: string | null;
 }
 
@@ -102,20 +110,32 @@ export interface TraceEvaluation {
     evaluation_ref: string;
     outdated: boolean;
     status: string;
-    run?: {
+    run: {
       id: string;
-      model: string;
+      model?: string;
       status: string;
+      error: string | null;
       updated_at: string;
       evaluators: {
         key: string;
-        label: string;
-        description: string;
-        type: string;
-        output: { value: unknown; confidence?: number | null; explanation?: UntrustedText; [field: string]: unknown };
+        label?: string;
+        description?: string;
+        type?: string;
+        /** The evaluator's output definition, such as its type and options. */
+        output?: Record<string, unknown>;
+        status: string;
+        value: unknown;
+        confidence: number;
+        explanation: UntrustedText;
+        error: string | null;
       }[];
-    };
-    human_review?: Record<string, unknown>;
+    } | null;
+    human_review: {
+      id: string;
+      reviewed_by_user_id: string;
+      updated_at: string;
+      outputs: { key: string; value: unknown }[];
+    } | null;
   };
 }
 
@@ -163,7 +183,7 @@ export class RoomClient {
   }
 
   /** Traces whose current eval result matches, newest first. Needs a task grant. */
-  async evalMatches(deploymentId: string, params: EvalMatchesParams): Promise<{ traces: EvalMatch[] }> {
+  async evalMatches(deploymentId: string, params: EvalMatchesParams): Promise<EvalMatches> {
     const query = new URLSearchParams();
     const entries = {
       evaluator: params.evaluator,
@@ -181,7 +201,7 @@ export class RoomClient {
   }
 
   /** The traces a policy task's eval trigger counted, from the task's `origin`. */
-  async matchesFromOrigin(origin: TaskOrigin, opts: { limit?: number } = {}): Promise<{ traces: EvalMatch[] }> {
+  async matchesFromOrigin(origin: TaskOrigin, opts: { limit?: number } = {}): Promise<EvalMatches> {
     const { subject, trigger, window } = origin;
     if (subject.entity !== 'agent') {
       throw new Error(`origin subject is ${subject.entity} ${subject.id}, not an agent: only an agent has traces`);

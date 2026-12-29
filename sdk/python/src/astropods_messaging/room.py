@@ -37,7 +37,7 @@ class UntrustedText:
 _UNTRUSTED_PATHS = {
     "trace": ["trace.input", "trace.output"],
     "observation": ["input", "output", "metadata"],
-    "evaluation": ["evaluation.run.evaluators.*.output.explanation", "evaluation.human_review.evaluators.*.output.explanation"],
+    "evaluation": ["evaluation.run.evaluators.*.explanation"],
 }
 
 
@@ -132,8 +132,10 @@ class RoomClient:
         min_confidence: Optional[float] = None,
         limit: Optional[int] = None,
     ) -> dict:
-        """Traces whose current eval result matches, newest first. Needs a task
-        grant. start_at is included and end_at excluded; value is sent JSON-encoded."""
+        """{"traces": [...], "truncated": bool}: the traces whose current eval
+        result matches, newest first. Needs a task grant. start_at is included
+        and end_at excluded; value is sent JSON-encoded. truncated is True when
+        more traces matched than limit: raise it (max 100) or narrow the window."""
         params = {
             "evaluator": evaluator,
             "start_at": start_at,
@@ -172,7 +174,7 @@ class RoomClient:
         return _wrap_untrusted(self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}"), _UNTRUSTED_PATHS["trace"])
 
     def trace_evaluation(self, deployment_id: str, trace_id: str) -> dict:
-        """The trace's evaluation. Each evaluator's explanation is UntrustedText."""
+        """The trace's evaluation. Each run evaluator's explanation is UntrustedText."""
         return _wrap_untrusted(self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}/evaluation"), _UNTRUSTED_PATHS["evaluation"])
 
     def observation(self, deployment_id: str, observation_id: str) -> dict:

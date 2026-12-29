@@ -106,7 +106,7 @@ POLICY_ORIGIN = {**ORIGIN, "trigger": {**ORIGIN["trigger"], "value": "fail", "mi
 
 
 def test_eval_matches_gets_the_agents_path_with_every_param_and_the_grants_bearer(server, room):
-    server.body = {"traces": [{"trace_id": "t1", "source": "run"}]}
+    server.body = {"traces": [{"trace_id": "t1", "source": "run"}], "truncated": True}
     result = room.eval_matches(
         "dep_9",
         evaluator="exposed_pii",
@@ -117,7 +117,7 @@ def test_eval_matches_gets_the_agents_path_with_every_param_and_the_grants_beare
         min_confidence=0.5,
         limit=50,
     )
-    assert result == {"traces": [{"trace_id": "t1", "source": "run"}]}
+    assert result == {"traces": [{"trace_id": "t1", "source": "run"}], "truncated": True}
     assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/eval-matches"
     assert server.query() == {
         "evaluator": "exposed_pii",
@@ -181,26 +181,23 @@ def test_trace_wraps_the_traces_input_and_output_as_untrusted_text(server, room)
 
 
 def test_trace_evaluation_gets_the_evaluation_without_a_run_or_review(server, room):
-    server.body = {"evaluation": {"evaluation_ref": "r1", "outdated": False, "status": "pending"}}
+    server.body = {"evaluation": {"evaluation_ref": "r1", "outdated": False, "status": "pending", "run": None, "human_review": None}}
     assert room.trace_evaluation("dep_9", "t1") == server.body
     assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation"
 
 
-def test_trace_evaluation_wraps_each_explanation_in_a_run_and_a_human_review_as_untrusted_text(server, room):
-    def evaluator(explanation=None):
-        return {"key": "pii", "output": {"value": True, **({"explanation": explanation} if explanation else {})}}
-
+def test_trace_evaluation_wraps_each_run_evaluators_explanation_and_leaves_the_review_as_sent(server, room):
+    review = {"id": "rev_1", "reviewed_by_user_id": "u1", "updated_at": "2026-12-28T10:00:00Z", "outputs": [{"key": "pii", "value": False}]}
     server.body = {"evaluation": {
         "status": "done",
-        "run": {"id": "run_1", "evaluators": [evaluator('it quotes "my SSN"'), evaluator()]},
-        "human_review": {"evaluators": [evaluator("the user wrote this")]},
+        "run": {"id": "run_1", "evaluators": [{"key": "pii", "output": {"type": "boolean"}, "value": True, "explanation": 'it quotes "my SSN"'}]},
+        "human_review": review,
     }}
     evaluation = room.trace_evaluation("dep_9", "t1")["evaluation"]
-    assert [e["output"] for e in evaluation["run"]["evaluators"]] == [
-        {"value": True, "explanation": UntrustedText('it quotes "my SSN"')},
-        {"value": True},
+    assert evaluation["run"]["evaluators"] == [
+        {"key": "pii", "output": {"type": "boolean"}, "value": True, "explanation": UntrustedText('it quotes "my SSN"')},
     ]
-    assert evaluation["human_review"]["evaluators"][0]["output"]["explanation"] == UntrustedText("the user wrote this")
+    assert evaluation["human_review"] == review
 
 
 def test_observation_wraps_the_spans_input_output_and_metadata_as_untrusted_text(server, room):

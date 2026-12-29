@@ -105,7 +105,7 @@ describe('RoomClient trace reads', () => {
   };
 
   it("gets eval matches from the agent's path with every param and the grant's bearer", async () => {
-    respond = () => Response.json({ traces: [{ trace_id: 't1', source: 'run' }] });
+    respond = () => Response.json({ traces: [{ trace_id: 't1', source: 'run' }], truncated: true });
     const result = await room.evalMatches('dep_9', {
       evaluator: 'exposed_pii',
       startAt: '2026-12-16T10:00:00Z',
@@ -115,7 +115,7 @@ describe('RoomClient trace reads', () => {
       minConfidence: 0.5,
       limit: 50,
     });
-    expect(result).toEqual({ traces: [{ trace_id: 't1', source: 'run' }] } as never);
+    expect(result).toEqual({ traces: [{ trace_id: 't1', source: 'run' }], truncated: true } as never);
     expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/eval-matches');
     expect(Object.fromEntries(calls[0].url.searchParams)).toEqual({
       evaluator: 'exposed_pii',
@@ -188,28 +188,29 @@ describe('RoomClient trace reads', () => {
   });
 
   it("gets a trace's evaluation without a run or review", async () => {
-    respond = () => Response.json({ evaluation: { evaluation_ref: 'r1', outdated: false, status: 'pending' } });
+    const body = { evaluation: { evaluation_ref: 'r1', outdated: false, status: 'pending', run: null, human_review: null } };
+    respond = () => Response.json(body);
     const result = await room.traceEvaluation('dep_9', 't1');
     expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation');
-    expect(result).toEqual({ evaluation: { evaluation_ref: 'r1', outdated: false, status: 'pending' } });
+    expect(result).toEqual(body);
   });
 
-  it("wraps each evaluator's explanation in a run and a human review as untrusted text", async () => {
-    const evaluator = (explanation?: string) => ({ key: 'pii', output: { value: true, ...(explanation ? { explanation } : {}) } });
+  it("wraps each run evaluator's explanation as untrusted text and leaves the review as sent", async () => {
+    const review = { id: 'rev_1', reviewed_by_user_id: 'u1', updated_at: '2026-12-28T10:00:00Z', outputs: [{ key: 'pii', value: false }] };
     respond = () =>
       Response.json({
         evaluation: {
           status: 'done',
-          run: { id: 'run_1', evaluators: [evaluator('it quotes "my SSN"'), evaluator()] },
-          human_review: { evaluators: [evaluator('the user wrote this')] },
+          run: { id: 'run_1', evaluators: [{ key: 'pii', output: { type: 'boolean' }, value: true, explanation: 'it quotes "my SSN"' }] },
+          human_review: review,
         },
       });
     const { evaluation } = await room.traceEvaluation('dep_9', 't1');
-    const [quoted, plain] = evaluation.run!.evaluators;
-    expect(quoted.output.explanation).toEqual(new UntrustedText('it quotes "my SSN"'));
-    expect(quoted.output.value).toBe(true);
-    expect(plain.output).not.toHaveProperty('explanation');
-    expect((evaluation.human_review as any).evaluators[0].output.explanation).toEqual(new UntrustedText('the user wrote this'));
+    const [pii] = evaluation.run!.evaluators;
+    expect(pii.explanation).toEqual(new UntrustedText('it quotes "my SSN"'));
+    expect(pii.value).toBe(true);
+    expect(pii.output).toEqual({ type: 'boolean' });
+    expect(evaluation.human_review).toEqual(review);
   });
 
   it("wraps an observation's input and output as untrusted text", async () => {
