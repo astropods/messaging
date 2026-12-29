@@ -1,4 +1,4 @@
-import type { Message, MessagingClient, RoomGrant } from './messaging-client';
+import type { Message, MessagingClient, PlatformContext, RoomGrant } from './messaging-client';
 
 export interface RoomDocument {
   id: string;
@@ -16,9 +16,174 @@ export interface RoomTask {
 }
 
 export class RoomError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string) {
     super(message);
   }
+}
+
+/** End users' text. Put it in a prompt only through `fenced()`. */
+export class UntrustedText {
+  constructor(readonly value: unknown) {}
+
+  /**
+   * The content inside `<untrusted_trace_content>` tags, with any closing tag in it escaped.
+   * `maxChars` caps the content and marks the cut inside the block.
+   */
+  fenced({ maxChars }: { maxChars?: number } = {}): string {
+    let text = typeof this.value === 'string' ? this.value : JSON.stringify(this.value ?? null);
+    if (maxChars !== undefined && text.length > maxChars) {
+      const chars = Array.from(text);
+      if (chars.length > maxChars) {
+        text = `${chars.slice(0, maxChars).join('')}\n[truncated: showing ${maxChars} of ${chars.length} characters]`;
+      }
+    }
+    return `<untrusted_trace_content>\n${text.replace(/<(\/untrusted_trace_content)/gi, '<\\$1')}\n</untrusted_trace_content>`;
+  }
+}
+
+const UNTRUSTED_PATHS = {
+  evalMatches: ['traces.*.value'],
+  trace: [
+    'trace.name',
+    'trace.input',
+    'trace.output',
+    'trace.metadata',
+    'trace.user_id',
+    'trace.session_id',
+    'observations.*.name',
+    'observations.*.status_message',
+    'scores.*.comment',
+    'scores.*.string_value',
+  ],
+  observation: ['name', 'input', 'output', 'metadata', 'status_message'],
+  evaluation: ['evaluation.run.evaluators.*.value', 'evaluation.run.evaluators.*.explanation', 'evaluation.human_review.outputs.*.value'],
+};
+
+function wrapUntrusted<T>(body: unknown, paths: string[]): T {
+  for (const path of paths) wrapAt(body, path.split('.'));
+  return body as T;
+}
+
+function wrapAt(node: unknown, [key, ...rest]: string[]): void {
+  if (node === null || typeof node !== 'object') return;
+  if (key === '*') {
+    if (Array.isArray(node)) for (const item of node) wrapAt(item, rest);
+    return;
+  }
+  const record = node as Record<string, unknown>;
+  if (!(key in record)) return;
+  const value = record[key];
+  if (rest.length) wrapAt(value, rest);
+  else if (value !== null && typeof value !== 'number' && typeof value !== 'boolean') record[key] = new UntrustedText(value);
+}
+
+/** A field that can hold end users' text: `UntrustedText` unless the server sent a number, boolean, or null. */
+export type UntrustedValue = UntrustedText | number | boolean | null;
+
+export type ObservationType = 'span' | 'generation' | 'event' | (string & {});
+export type ObservationLevel = 'debug' | 'default' | 'warning' | 'error' | (string & {});
+
+/** A span in a trace's tree, without input, output, or metadata. */
+export interface TraceObservation {
+  id: string;
+  parent_id: string;
+  type: ObservationType;
+  level: ObservationLevel;
+  name: UntrustedText;
+  status_message: UntrustedText;
+  [field: string]: unknown;
+}
+
+export interface Observation extends TraceObservation {
+  input?: UntrustedText;
+  output?: UntrustedText;
+  metadata?: UntrustedText;
+}
+
+export interface EvalMatchesParams {
+  evaluator: string;
+  /** RFC 3339, included. */
+  startAt: string;
+  /** RFC 3339, excluded. At most 30 days after `startAt`. */
+  endAt: string;
+  /** Defaults to the agent's active set. */
+  evaluationSet?: string;
+  /** Sent JSON-encoded. Omit to match every value. */
+  value?: unknown;
+  minConfidence?: number;
+  limit?: number;
+}
+
+export interface EvalMatches {
+  traces: EvalMatch[];
+  /** More traces matched than `limit`: raise it (max 100) or narrow the window. */
+  truncated: boolean;
+}
+
+export interface EvalMatch {
+  trace_id: string;
+  trace_timestamp: string;
+  value: UntrustedValue;
+  /** Null for a review. */
+  confidence: number | null;
+  source: 'run' | 'review';
+  /** Null for a review. */
+  evaluation_run_id: string | null;
+  /** Null for a run. */
+  human_review_id: string | null;
+}
+
+export interface TraceDetail {
+  trace: {
+    trace_id: string;
+    name?: UntrustedText;
+    input?: UntrustedText | null;
+    output?: UntrustedText | null;
+    metadata?: UntrustedText | null;
+    user_id?: UntrustedText;
+    session_id?: UntrustedText;
+    /** Only the kind: a room read looks up no user's identity. */
+    user_details?: { kind: string };
+    [field: string]: unknown;
+  };
+  /** Read one's input and output with `observation()`. */
+  observations: TraceObservation[];
+  scores: (Record<string, unknown> & { comment?: UntrustedText; string_value?: UntrustedText })[];
+  in_dataset: boolean;
+}
+
+export interface TraceEvaluation {
+  evaluation: {
+    evaluation_ref: string;
+    outdated: boolean;
+    status: string;
+    run: {
+      id: string;
+      model?: string;
+      status: string;
+      error: string | null;
+      updated_at: string;
+      evaluators: {
+        key: string;
+        label?: string;
+        description?: string;
+        type?: string;
+        /** The evaluator's output definition, such as its type and options. */
+        output?: Record<string, unknown>;
+        status: string;
+        value: UntrustedValue;
+        confidence: number;
+        explanation: UntrustedText;
+        error: string | null;
+      }[];
+    } | null;
+    human_review: {
+      id: string;
+      reviewed_by_user_id: string;
+      updated_at: string;
+      outputs: { key: string; value: UntrustedValue }[];
+    } | null;
+  };
 }
 
 /**
@@ -62,6 +227,62 @@ export class RoomClient {
     return this.request('GET', `/tasks?scope=${scope}`);
   }
 
+  /** Traces whose current eval result matches, newest first. Needs a task grant. */
+  async evalMatches(deploymentId: string, params: EvalMatchesParams): Promise<EvalMatches> {
+    const query = new URLSearchParams();
+    const entries = {
+      evaluator: params.evaluator,
+      start_at: params.startAt,
+      end_at: params.endAt,
+      evaluation_set: params.evaluationSet,
+      value: params.value == null ? undefined : JSON.stringify(params.value),
+      min_confidence: params.minConfidence,
+      limit: params.limit,
+    };
+    for (const [key, value] of Object.entries(entries)) {
+      if (value != null) query.set(key, String(value));
+    }
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/eval-matches?${query}`), UNTRUSTED_PATHS.evalMatches);
+  }
+
+  /** The traces a policy task's eval trigger counted, from the task's `origin`. */
+  async matchesFromOrigin(origin: TaskOrigin, opts: { limit?: number } = {}): Promise<EvalMatches> {
+    const { subject, trigger, window } = origin;
+    if (!subject) {
+      throw new Error('origin has no subject');
+    }
+    if (subject.entity !== 'agent') {
+      throw new Error(`origin subject is ${subject.entity} ${subject.id}, not an agent: only an agent has traces`);
+    }
+    if (!window) {
+      throw new Error('origin has no window: its trigger does not count over time');
+    }
+    if (typeof trigger?.evaluator !== 'string') {
+      throw new Error('origin trigger has no evaluator: it is not an eval trigger');
+    }
+    return this.evalMatches(subject.id, {
+      evaluator: trigger.evaluator,
+      startAt: window.start_at,
+      endAt: window.end_at,
+      evaluationSet: origin.evaluation_set,
+      value: trigger.value,
+      minConfidence: trigger.minConfidence as number | undefined,
+      limit: opts.limit,
+    });
+  }
+
+  async trace(deploymentId: string, traceId: string): Promise<TraceDetail> {
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}`), UNTRUSTED_PATHS.trace);
+  }
+
+  async traceEvaluation(deploymentId: string, traceId: string): Promise<TraceEvaluation> {
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}/evaluation`), UNTRUSTED_PATHS.evaluation);
+  }
+
+  async observation(deploymentId: string, observationId: string): Promise<Observation> {
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/observations/${encodeURIComponent(observationId)}`), UNTRUSTED_PATHS.observation);
+  }
+
   private async request<T>(method: string, path: string, body?: Uint8Array | string, contentType?: string): Promise<T> {
     const g = await this.grant();
     const res = await fetch(`${g.apiUrl}/api/v1/rooms/${encodeURIComponent(g.roomId)}${path}`, {
@@ -72,13 +293,20 @@ export class RoomClient {
     const text = await res.text();
     if (!res.ok) {
       let message = text;
+      let code: string | undefined;
       try {
-        message = JSON.parse(text).error ?? text;
+        const body = JSON.parse(text);
+        message = body.error ?? text;
+        code = body.code;
       } catch {}
-      throw new RoomError(res.status, message);
+      throw new RoomError(res.status, message, code);
     }
     return (text ? JSON.parse(text) : {}) as T;
   }
+}
+
+function agentPath(deploymentId: string): string {
+  return `/agents/${encodeURIComponent(deploymentId)}`;
 }
 
 export interface RoomTaskInput {
@@ -112,6 +340,8 @@ export interface MeshTask {
   onBehalfOf?: { kind: 'user' | 'agent' | 'policy'; id: string };
   /** Set only on a task the account's overseer sent. */
   origin?: TaskOrigin;
+  /** The room's repository, as `owner/name`. Set only on a task the account's overseer sent. */
+  repository?: string;
 }
 
 // The broker sets mesh_from from the sender's credential, and only the
@@ -137,6 +367,19 @@ export function meshTask(message: Message): MeshTask | null {
   if (!data || message.platform !== 'mesh') {
     return null;
   }
+  return readMeshTask(data);
+}
+
+/**
+ * The same as `meshTask`, from a message's platform context alone. Null when
+ * its platform data has no `mesh_from`.
+ */
+export function meshTaskFromContext(platformContext: PlatformContext | undefined): MeshTask | null {
+  const data = platformContext?.platformData;
+  return data?.mesh_from ? readMeshTask(data) : null;
+}
+
+function readMeshTask(data: { [key: string]: string }): MeshTask {
   const task: MeshTask = { inputs: [] };
   const trusted = fromOverseer(data);
   try {
@@ -152,6 +395,7 @@ export function meshTask(message: Message): MeshTask | null {
       task.onBehalfOf = { kind: metadata.on_behalf_of.kind, id: metadata.on_behalf_of.id };
     }
     task.roomTaskId ??= metadata?.room_task_id;
+    if (trusted && typeof metadata?.repository === 'string') task.repository = metadata.repository;
   } catch {
     return task;
   }
