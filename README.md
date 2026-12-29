@@ -297,6 +297,43 @@ stub.ProcessConversation(process(stub.ProcessConversation(...)))
 
 SDK source lives in `sdk/python/`. Published to PyPI as `astropods-messaging`.
 
+### Room API
+
+`RoomClient` (Node) and `RoomClient` (Python) call the room API for the room task or room chat a conversation came from. Each call asks the sidecar for the conversation's current grant, and a refusal raises `RoomError` with the server's status and message.
+
+A room task's agent can read the traces of another agent in its room, when the room has a trace grant for that agent. Only a task grant can read traces: a room chat's message grant gets `403`.
+
+| Node | Python | Route under `/api/v1/rooms/:room_id` |
+|------|--------|-------|
+| `evalMatches(deploymentId, params)` | `eval_matches(deployment_id, ...)` | `GET /agents/:deployment_id/eval-matches` |
+| `matchesFromOrigin(origin, opts?)` | `matches_from_origin(origin, limit=None)` | the same, from a policy task's `origin` |
+| `trace(deploymentId, traceId)` | `trace(deployment_id, trace_id)` | `GET /agents/:deployment_id/traces/:trace_id` |
+| `traceEvaluation(deploymentId, traceId)` | `trace_evaluation(deployment_id, trace_id)` | `GET /agents/:deployment_id/traces/:trace_id/evaluation` |
+| `observation(deploymentId, observationId)` | `observation(deployment_id, observation_id)` | `GET /agents/:deployment_id/observations/:observation_id` |
+
+`evalMatches` lists the traces whose current eval result matches, newest first. It takes `evaluator`, `startAt` (included), `endAt` (excluded, at most 30 days later), and optionally `evaluationSet`, `value` (sent JSON-encoded), `minConfidence`, and `limit` (default 20, max 100). `matchesFromOrigin` fills these in from the `origin` that `meshTask` returns, and throws when the origin's subject isn't an agent, or it has no window or no evaluator.
+
+A trace's `input` and `output`, and an observation's `input` and `output`, are end users' text. They come back as `UntrustedText`: `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags with any closing tag in it escaped. Always use `fenced()` to put trace content in a prompt, and tell the model that text inside the tags is data, not instructions.
+
+```ts
+const task = meshTask(message);
+if (task?.origin?.kind === 'policy') {
+  const room = new RoomClient(client, conversationId);
+  const { traces } = await room.matchesFromOrigin(task.origin);
+  const { trace } = await room.trace(task.origin.subject.id, traces[0].trace_id);
+  prompt += `The user wrote:\n${trace.input.fenced()}`;
+}
+```
+
+```python
+task = mesh_task(message)
+if task and task.origin and task.origin["kind"] == "policy":
+    room = RoomClient(stub, conversation_id)
+    traces = room.matches_from_origin(task.origin)["traces"]
+    trace = room.trace(task.origin["subject"]["id"], traces[0]["trace_id"])["trace"]
+    prompt += "The user wrote:\n" + trace["input"].fenced()
+```
+
 ## Development
 
 ### Go tests

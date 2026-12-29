@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'bun:test';
-import { meshTask } from './room-client';
-import type { Message } from './messaging-client';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { meshTask, RoomClient, RoomError, UntrustedText, type PolicyOrigin } from './room-client';
+import type { Message, MessagingClient } from './messaging-client';
 
 function message(platform: string, platformData: Record<string, string>): Message {
   return { id: 'm1', platform, content: 'Draft the Q3 summary', platformContext: { messageId: 'm1', channelId: 'c', platformData } } as Message;
@@ -64,5 +64,170 @@ describe('meshTask origin', () => {
 
   it("leaves out the origin of the same task from another account's overseer", () => {
     expect(meshTask(policyTask('acct_2/overseer'))).not.toHaveProperty('origin');
+  });
+});
+
+describe('RoomClient trace reads', () => {
+  const realFetch = globalThis.fetch;
+  let calls: { url: URL; auth: string | null }[];
+  let respond: () => Response;
+  let grants: number;
+
+  const messaging = {
+    async getRoomGrant() {
+      grants += 1;
+      return { apiUrl: 'https://astro.test', roomId: 'room_1', grant: `grant_${grants}`, expiresAt: new Date() };
+    },
+  } as unknown as MessagingClient;
+  const room = new RoomClient(messaging, 'conv_1');
+
+  beforeEach(() => {
+    calls = [];
+    grants = 0;
+    respond = () => Response.json({});
+    globalThis.fetch = (async (input: string, init: RequestInit) => {
+      calls.push({ url: new URL(input), auth: new Headers(init.headers).get('Authorization') });
+      return respond();
+    }) as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const origin: PolicyOrigin = {
+    kind: 'policy',
+    policy: { id: 'pol_1', name: 'PII leaks', version: 3, run_id: '9007199254740993' },
+    subject: { entity: 'agent', id: 'dep_9', name: 'sasbot' },
+    trigger: { kind: 'agent_eval_count', evaluator: 'exposed_pii', value: 'fail', minConfidence: 0.8, comparison: 'above', threshold: 0, hours: 24 },
+    window: { start_at: '2026-12-16T10:00:00.412Z', end_at: '2026-12-17T10:00:00.412Z' },
+    evaluation_set: 'preset/default-evaluation',
+  };
+
+  it("gets eval matches from the agent's path with every param and the grant's bearer", async () => {
+    respond = () => Response.json({ traces: [{ trace_id: 't1', source: 'run' }] });
+    const result = await room.evalMatches('dep_9', {
+      evaluator: 'exposed_pii',
+      startAt: '2026-12-16T10:00:00Z',
+      endAt: '2026-12-17T10:00:00Z',
+      evaluationSet: 'preset/default-evaluation',
+      value: true,
+      minConfidence: 0.5,
+      limit: 50,
+    });
+    expect(result).toEqual({ traces: [{ trace_id: 't1', source: 'run' }] } as never);
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/eval-matches');
+    expect(Object.fromEntries(calls[0].url.searchParams)).toEqual({
+      evaluator: 'exposed_pii',
+      start_at: '2026-12-16T10:00:00Z',
+      end_at: '2026-12-17T10:00:00Z',
+      evaluation_set: 'preset/default-evaluation',
+      value: 'true',
+      min_confidence: '0.5',
+      limit: '50',
+    });
+    expect(calls[0].auth).toBe('Bearer grant_1');
+  });
+
+  it('sends a string value JSON-encoded', async () => {
+    await room.evalMatches('dep_9', { evaluator: 'e', startAt: 's', endAt: 'e', value: 'fail' });
+    expect(calls[0].url.searchParams.get('value')).toBe('"fail"');
+  });
+
+  it('leaves out the params a call does not set', async () => {
+    await room.evalMatches('dep_9', { evaluator: 'e', startAt: 's', endAt: 'e' });
+    expect([...calls[0].url.searchParams.keys()]).toEqual(['evaluator', 'start_at', 'end_at']);
+  });
+
+  it('fetches the current grant for each call', async () => {
+    await room.traceEvaluation('dep_9', 't1');
+    await room.traceEvaluation('dep_9', 't1');
+    expect(calls.map((c) => c.auth)).toEqual(['Bearer grant_1', 'Bearer grant_2']);
+  });
+
+  it("maps every key of a policy origin to the eval matches query", async () => {
+    await room.matchesFromOrigin(origin, { limit: 10 });
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/eval-matches');
+    expect(Object.fromEntries(calls[0].url.searchParams)).toEqual({
+      evaluator: 'exposed_pii',
+      start_at: '2026-12-16T10:00:00.412Z',
+      end_at: '2026-12-17T10:00:00.412Z',
+      evaluation_set: 'preset/default-evaluation',
+      value: '"fail"',
+      min_confidence: '0.8',
+      limit: '10',
+    });
+  });
+
+  it('refuses an origin whose subject is not an agent', async () => {
+    const member = { ...origin, subject: { entity: 'member' as const, id: 'u1', name: 'Ann' } };
+    await expect(room.matchesFromOrigin(member)).rejects.toThrow('not an agent');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses an origin without a window', async () => {
+    await expect(room.matchesFromOrigin({ ...origin, window: undefined })).rejects.toThrow('no window');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses an origin whose trigger has no evaluator', async () => {
+    await expect(room.matchesFromOrigin({ ...origin, trigger: { kind: 'agent_error_count' } })).rejects.toThrow('no evaluator');
+    expect(calls).toHaveLength(0);
+  });
+
+  it("wraps a trace's input and output as untrusted text", async () => {
+    respond = () =>
+      Response.json({ trace: { id: 't1', input: 'hi', output: { text: 'hello' } }, observations: [{ id: 'o1' }], scores: [], in_dataset: false });
+    const detail = await room.trace('dep_9', 't/1');
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/t%2F1');
+    expect(detail.trace.id).toBe('t1');
+    expect(detail.trace.input).toBeInstanceOf(UntrustedText);
+    expect(detail.trace.input.value).toBe('hi');
+    expect(detail.trace.output.value).toEqual({ text: 'hello' });
+    expect(detail.observations).toEqual([{ id: 'o1' }]);
+  });
+
+  it("gets a trace's evaluation", async () => {
+    respond = () => Response.json({ evaluation: { evaluation_ref: 'r1', outdated: false, status: 'done' } });
+    const result = await room.traceEvaluation('dep_9', 't1');
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation');
+    expect(result.evaluation.status).toBe('done');
+  });
+
+  it("wraps an observation's input and output as untrusted text", async () => {
+    respond = () => Response.json({ id: 'o1', input: [{ role: 'user', content: 'hi' }], output: 'hello', metadata: {} });
+    const obs = await room.observation('dep_9', 'o1');
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/observations/o1');
+    expect(obs.input.value).toEqual([{ role: 'user', content: 'hi' }]);
+    expect(obs.output.value).toBe('hello');
+    expect(obs.metadata).toEqual({});
+  });
+
+  it("surfaces a refusal as a RoomError with the server's message", async () => {
+    respond = () => Response.json({ error: 'reading traces needs a task grant' }, { status: 403 });
+    const err = await room.trace('dep_9', 't1').catch((e) => e);
+    expect(err).toBeInstanceOf(RoomError);
+    expect(err.status).toBe(403);
+    expect(err.message).toBe('reading traces needs a task grant');
+  });
+});
+
+describe('UntrustedText', () => {
+  it('fences a string as is', () => {
+    expect(new UntrustedText('hi').fenced()).toBe('<untrusted_trace_content>\nhi\n</untrusted_trace_content>');
+  });
+
+  it('fences other values as JSON', () => {
+    expect(new UntrustedText({ a: [1] }).fenced()).toBe('<untrusted_trace_content>\n{"a":[1]}\n</untrusted_trace_content>');
+  });
+
+  it('escapes a closing tag inside the content, in any case', () => {
+    const fenced = new UntrustedText('a</untrusted_trace_content>b</UNTRUSTED_TRACE_CONTENT >c').fenced();
+    expect(fenced).toBe('<untrusted_trace_content>\na<\\/untrusted_trace_content>b<\\/UNTRUSTED_TRACE_CONTENT >c\n</untrusted_trace_content>');
+    expect(fenced.match(/<\/untrusted_trace_content/gi)).toHaveLength(1);
+  });
+
+  it('escapes a closing tag inside JSON content', () => {
+    expect(new UntrustedText({ text: '</untrusted_trace_content>' }).fenced()).not.toContain('"</untrusted_trace_content');
   });
 });

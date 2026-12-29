@@ -21,6 +21,80 @@ export class RoomError extends Error {
   }
 }
 
+/** End-user text from a trace. Put it in a prompt only through `fenced()`. */
+export class UntrustedText {
+  constructor(readonly value: unknown) {}
+
+  /** The content inside `<untrusted_trace_content>` tags, with any closing tag in it escaped. */
+  fenced(): string {
+    const text = typeof this.value === 'string' ? this.value : JSON.stringify(this.value ?? null);
+    return `<untrusted_trace_content>\n${text.replace(/<(\/untrusted_trace_content)/gi, '<\\$1')}\n</untrusted_trace_content>`;
+  }
+}
+
+type WithUntrustedIO = Record<string, unknown> & { input: UntrustedText; output: UntrustedText };
+
+function withUntrustedIO(record: Record<string, unknown>): WithUntrustedIO {
+  return { ...record, input: new UntrustedText(record.input), output: new UntrustedText(record.output) };
+}
+
+export interface EvalMatchesParams {
+  evaluator: string;
+  /** RFC 3339, included. */
+  startAt: string;
+  /** RFC 3339, excluded. At most 30 days after `startAt`. */
+  endAt: string;
+  /** Defaults to the agent's active set. */
+  evaluationSet?: string;
+  /** Sent JSON-encoded. Omit to match every value. */
+  value?: unknown;
+  minConfidence?: number;
+  limit?: number;
+}
+
+export interface EvalMatch {
+  trace_id: string;
+  trace_timestamp: string;
+  value: unknown;
+  /** Null for a review. */
+  confidence: number | null;
+  source: 'run' | 'review';
+  evaluation_run_id: string | null;
+  human_review_id: string | null;
+}
+
+export interface TraceDetail {
+  trace: WithUntrustedIO;
+  /** Spans without input or output: read one with `observation()`. */
+  observations: Record<string, unknown>[];
+  scores: Record<string, unknown>[];
+  in_dataset: boolean;
+}
+
+export interface TraceEvaluation {
+  evaluation: {
+    evaluation_ref: string;
+    outdated: boolean;
+    status: string;
+    run?: {
+      id: string;
+      model: string;
+      status: string;
+      updated_at: string;
+      evaluators: {
+        key: string;
+        label: string;
+        description: string;
+        type: string;
+        output: { value: unknown; confidence?: number | null; explanation?: string; [field: string]: unknown };
+      }[];
+    };
+    human_review?: Record<string, unknown>;
+  };
+}
+
+export type Observation = WithUntrustedIO;
+
 /**
  * Room API calls for the agent mesh task or message a conversation came from.
  * Each call asks the messaging sidecar for the conversation's current grant,
@@ -62,6 +136,60 @@ export class RoomClient {
     return this.request('GET', `/tasks?scope=${scope}`);
   }
 
+  /** Traces whose current eval result matches, newest first. Needs a task grant. */
+  async evalMatches(deploymentId: string, params: EvalMatchesParams): Promise<{ traces: EvalMatch[] }> {
+    const query = new URLSearchParams();
+    const entries = {
+      evaluator: params.evaluator,
+      start_at: params.startAt,
+      end_at: params.endAt,
+      evaluation_set: params.evaluationSet,
+      value: params.value == null ? undefined : JSON.stringify(params.value),
+      min_confidence: params.minConfidence,
+      limit: params.limit,
+    };
+    for (const [key, value] of Object.entries(entries)) {
+      if (value != null) query.set(key, String(value));
+    }
+    return this.request('GET', `${agentPath(deploymentId)}/eval-matches?${query}`);
+  }
+
+  /** The traces a policy task's eval trigger counted, from the task's `origin`. */
+  async matchesFromOrigin(origin: TaskOrigin, opts: { limit?: number } = {}): Promise<{ traces: EvalMatch[] }> {
+    const { subject, trigger, window } = origin;
+    if (subject.entity !== 'agent') {
+      throw new Error(`origin subject is ${subject.entity} ${subject.id}, not an agent: only an agent has traces`);
+    }
+    if (!window) {
+      throw new Error('origin has no window: its trigger does not count over time');
+    }
+    if (typeof trigger.evaluator !== 'string') {
+      throw new Error('origin trigger has no evaluator: it is not an eval trigger');
+    }
+    return this.evalMatches(subject.id, {
+      evaluator: trigger.evaluator,
+      startAt: window.start_at,
+      endAt: window.end_at,
+      evaluationSet: origin.evaluation_set,
+      value: trigger.value,
+      minConfidence: trigger.minConfidence as number | undefined,
+      limit: opts.limit,
+    });
+  }
+
+  async trace(deploymentId: string, traceId: string): Promise<TraceDetail> {
+    const body = await this.request<TraceDetail>('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}`);
+    return { ...body, trace: withUntrustedIO(body.trace) };
+  }
+
+  async traceEvaluation(deploymentId: string, traceId: string): Promise<TraceEvaluation> {
+    return this.request('GET', `${agentPath(deploymentId)}/traces/${encodeURIComponent(traceId)}/evaluation`);
+  }
+
+  async observation(deploymentId: string, observationId: string): Promise<Observation> {
+    return withUntrustedIO(await this.request('GET', `${agentPath(deploymentId)}/observations/${encodeURIComponent(observationId)}`));
+  }
+
   private async request<T>(method: string, path: string, body?: Uint8Array | string, contentType?: string): Promise<T> {
     const g = await this.grant();
     const res = await fetch(`${g.apiUrl}/api/v1/rooms/${encodeURIComponent(g.roomId)}${path}`, {
@@ -79,6 +207,10 @@ export class RoomClient {
     }
     return (text ? JSON.parse(text) : {}) as T;
   }
+}
+
+function agentPath(deploymentId: string): string {
+  return `/agents/${encodeURIComponent(deploymentId)}`;
 }
 
 export interface RoomTaskInput {

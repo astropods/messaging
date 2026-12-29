@@ -1,6 +1,7 @@
 """Room API calls for the agent mesh task or message a conversation came from."""
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +16,27 @@ class RoomError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+@dataclass(frozen=True)
+class UntrustedText:
+    """End-user text from a trace. Put it in a prompt only through fenced()."""
+
+    value: Any
+
+    def fenced(self) -> str:
+        """The content inside <untrusted_trace_content> tags, with any closing tag in it escaped."""
+        text = self.value if isinstance(self.value, str) else json.dumps(self.value, separators=(",", ":"), ensure_ascii=False)
+        text = re.sub(r"<(/untrusted_trace_content)", r"<\\\1", text, flags=re.IGNORECASE)
+        return f"<untrusted_trace_content>\n{text}\n</untrusted_trace_content>"
+
+
+def _with_untrusted_io(record: dict) -> dict:
+    return {**record, "input": UntrustedText(record.get("input")), "output": UntrustedText(record.get("output"))}
+
+
+def _agent_path(deployment_id: str) -> str:
+    return "/agents/" + urllib.parse.quote(deployment_id, safe="")
 
 
 @dataclass
@@ -72,6 +94,65 @@ class RoomClient:
 
     def list_tasks(self, scope: str = "assigned") -> dict:
         return self._request("GET", "/tasks?scope=" + urllib.parse.quote(scope))
+
+    def eval_matches(
+        self,
+        deployment_id: str,
+        *,
+        evaluator: str,
+        start_at: str,
+        end_at: str,
+        evaluation_set: Optional[str] = None,
+        value: Any = None,
+        min_confidence: Optional[float] = None,
+        limit: Optional[int] = None,
+    ) -> dict:
+        """Traces whose current eval result matches, newest first. Needs a task
+        grant. start_at is included and end_at excluded; value is sent JSON-encoded."""
+        params = {
+            "evaluator": evaluator,
+            "start_at": start_at,
+            "end_at": end_at,
+            "evaluation_set": evaluation_set,
+            "value": None if value is None else json.dumps(value),
+            "min_confidence": min_confidence,
+            "limit": limit,
+        }
+        query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        return self._request("GET", f"{_agent_path(deployment_id)}/eval-matches?{query}")
+
+    def matches_from_origin(self, origin: dict, limit: Optional[int] = None) -> dict:
+        """The traces a policy task's eval trigger counted, from the task's origin."""
+        subject, trigger, window = origin["subject"], origin["trigger"], origin.get("window")
+        if subject["entity"] != "agent":
+            raise ValueError(f"origin subject is {subject['entity']} {subject['id']}, not an agent: only an agent has traces")
+        if not window:
+            raise ValueError("origin has no window: its trigger does not count over time")
+        if not isinstance(trigger.get("evaluator"), str):
+            raise ValueError("origin trigger has no evaluator: it is not an eval trigger")
+        return self.eval_matches(
+            subject["id"],
+            evaluator=trigger["evaluator"],
+            start_at=window["start_at"],
+            end_at=window["end_at"],
+            evaluation_set=origin.get("evaluation_set"),
+            value=trigger.get("value"),
+            min_confidence=trigger.get("minConfidence"),
+            limit=limit,
+        )
+
+    def trace(self, deployment_id: str, trace_id: str) -> dict:
+        """The trace, its observations, scores, and in_dataset. The trace's input
+        and output are UntrustedText."""
+        body = self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}")
+        return {**body, "trace": _with_untrusted_io(body["trace"])}
+
+    def trace_evaluation(self, deployment_id: str, trace_id: str) -> dict:
+        return self._request("GET", f"{_agent_path(deployment_id)}/traces/{urllib.parse.quote(trace_id, safe='')}/evaluation")
+
+    def observation(self, deployment_id: str, observation_id: str) -> dict:
+        """One span in full. Its input and output are UntrustedText."""
+        return _with_untrusted_io(self._request("GET", f"{_agent_path(deployment_id)}/observations/{urllib.parse.quote(observation_id, safe='')}"))
 
     def _request(self, method: str, path: str, body: Optional[bytes] = None, content_type: Optional[str] = None) -> dict:
         g = self.grant()

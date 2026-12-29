@@ -1,7 +1,14 @@
+import io
 import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from types import SimpleNamespace
 
-from astropods_messaging import mesh_task
+import pytest
+
+from astropods_messaging import RoomClient, RoomError, UntrustedText, mesh_task
 
 
 def message(platform, platform_data):
@@ -54,3 +61,159 @@ def test_mesh_task_leaves_out_the_origin_of_the_same_task_from_another_agent():
 
 def test_mesh_task_leaves_out_the_origin_of_the_same_task_from_another_accounts_overseer():
     assert mesh_task(policy_task("acct_2/overseer")).origin is None
+
+
+class FakeStub:
+    def __init__(self):
+        self.grants = 0
+
+    def GetRoomGrant(self, request):
+        self.grants += 1
+        return SimpleNamespace(found=True, room_id="room_1", grant=f"grant_{self.grants}", expires_at=SimpleNamespace(seconds=0), api_url="https://astro.test")
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
+@pytest.fixture
+def server(monkeypatch):
+    state = SimpleNamespace(requests=[], status=200, body={})
+
+    def urlopen(req, timeout):
+        state.requests.append(req)
+        data = json.dumps(state.body).encode()
+        if state.status >= 400:
+            raise urllib.error.HTTPError(req.full_url, state.status, "refused", {}, io.BytesIO(data))
+        return FakeResponse(data)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    state.path = lambda i=-1: urllib.parse.urlsplit(state.requests[i].full_url).path
+    state.query = lambda i=-1: dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(state.requests[i].full_url).query))
+    return state
+
+
+@pytest.fixture
+def room():
+    return RoomClient(FakeStub(), "conv_1")
+
+
+POLICY_ORIGIN = {**ORIGIN, "trigger": {**ORIGIN["trigger"], "value": "fail", "minConfidence": 0.8}}
+
+
+def test_eval_matches_gets_the_agents_path_with_every_param_and_the_grants_bearer(server, room):
+    server.body = {"traces": [{"trace_id": "t1", "source": "run"}]}
+    result = room.eval_matches(
+        "dep_9",
+        evaluator="exposed_pii",
+        start_at="2026-12-16T10:00:00Z",
+        end_at="2026-12-17T10:00:00Z",
+        evaluation_set="preset/default-evaluation",
+        value=True,
+        min_confidence=0.5,
+        limit=50,
+    )
+    assert result == {"traces": [{"trace_id": "t1", "source": "run"}]}
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/eval-matches"
+    assert server.query() == {
+        "evaluator": "exposed_pii",
+        "start_at": "2026-12-16T10:00:00Z",
+        "end_at": "2026-12-17T10:00:00Z",
+        "evaluation_set": "preset/default-evaluation",
+        "value": "true",
+        "min_confidence": "0.5",
+        "limit": "50",
+    }
+    assert server.requests[0].get_header("Authorization") == "Bearer grant_1"
+
+
+def test_eval_matches_sends_a_string_value_json_encoded(server, room):
+    room.eval_matches("dep_9", evaluator="e", start_at="s", end_at="e", value="fail")
+    assert server.query()["value"] == '"fail"'
+
+
+def test_eval_matches_leaves_out_the_params_a_call_does_not_set(server, room):
+    room.eval_matches("dep_9", evaluator="e", start_at="s", end_at="e")
+    assert list(server.query()) == ["evaluator", "start_at", "end_at"]
+
+
+def test_room_client_fetches_the_current_grant_for_each_call(server, room):
+    room.trace_evaluation("dep_9", "t1")
+    room.trace_evaluation("dep_9", "t1")
+    assert [r.get_header("Authorization") for r in server.requests] == ["Bearer grant_1", "Bearer grant_2"]
+
+
+def test_matches_from_origin_maps_every_key_of_a_policy_origin_to_the_query(server, room):
+    room.matches_from_origin(POLICY_ORIGIN, limit=10)
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/eval-matches"
+    assert server.query() == {
+        "evaluator": "exposed_pii",
+        "start_at": "2026-12-16T10:00:00.412Z",
+        "end_at": "2026-12-17T10:00:00.412Z",
+        "evaluation_set": "preset/default-evaluation",
+        "value": '"fail"',
+        "min_confidence": "0.8",
+        "limit": "10",
+    }
+
+
+@pytest.mark.parametrize("change, error", [
+    ({"subject": {"entity": "member", "id": "u1", "name": "Ann"}}, "not an agent"),
+    ({"window": None}, "no window"),
+    ({"trigger": {"kind": "agent_error_count"}}, "no evaluator"),
+])
+def test_matches_from_origin_refuses_an_origin_missing_a_piece(server, room, change, error):
+    with pytest.raises(ValueError, match=error):
+        room.matches_from_origin({**POLICY_ORIGIN, **change})
+    assert server.requests == []
+
+
+def test_trace_wraps_the_traces_input_and_output_as_untrusted_text(server, room):
+    server.body = {"trace": {"id": "t1", "input": "hi", "output": {"text": "hello"}}, "observations": [{"id": "o1"}], "scores": [], "in_dataset": False}
+    detail = room.trace("dep_9", "t/1")
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/t%2F1"
+    assert detail["trace"] == {"id": "t1", "input": UntrustedText("hi"), "output": UntrustedText({"text": "hello"})}
+    assert detail["observations"] == [{"id": "o1"}]
+
+
+def test_trace_evaluation_gets_the_traces_evaluation(server, room):
+    server.body = {"evaluation": {"evaluation_ref": "r1", "outdated": False, "status": "done"}}
+    assert room.trace_evaluation("dep_9", "t1")["evaluation"]["status"] == "done"
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation"
+
+
+def test_observation_wraps_the_spans_input_and_output_as_untrusted_text(server, room):
+    server.body = {"id": "o1", "input": [{"role": "user", "content": "hi"}], "output": "hello", "metadata": {}}
+    obs = room.observation("dep_9", "o1")
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/observations/o1"
+    assert obs == {"id": "o1", "input": UntrustedText([{"role": "user", "content": "hi"}]), "output": UntrustedText("hello"), "metadata": {}}
+
+
+def test_a_refusal_surfaces_as_a_room_error_with_the_servers_message(server, room):
+    server.status, server.body = 403, {"error": "reading traces needs a task grant"}
+    with pytest.raises(RoomError) as err:
+        room.trace("dep_9", "t1")
+    assert err.value.status == 403
+    assert str(err.value) == "reading traces needs a task grant"
+
+
+def test_fenced_keeps_a_string_as_is():
+    assert UntrustedText("hi").fenced() == "<untrusted_trace_content>\nhi\n</untrusted_trace_content>"
+
+
+def test_fenced_writes_other_values_as_json():
+    assert UntrustedText({"a": [1]}).fenced() == '<untrusted_trace_content>\n{"a":[1]}\n</untrusted_trace_content>'
+
+
+def test_fenced_escapes_a_closing_tag_inside_the_content_in_any_case():
+    fenced = UntrustedText("a</untrusted_trace_content>b</UNTRUSTED_TRACE_CONTENT >c").fenced()
+    assert fenced == "<untrusted_trace_content>\na<\\/untrusted_trace_content>b<\\/UNTRUSTED_TRACE_CONTENT >c\n</untrusted_trace_content>"
+    assert len(re.findall("</untrusted_trace_content", fenced, flags=re.IGNORECASE)) == 1
+
+
+def test_fenced_escapes_a_closing_tag_inside_json_content():
+    assert '"</untrusted_trace_content' not in UntrustedText({"text": "</untrusted_trace_content>"}).fenced()
