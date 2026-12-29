@@ -319,9 +319,20 @@ A room task's agent can read the traces of another agent in its room, when the r
 | `traceEvaluation(deploymentId, traceId)` | `trace_evaluation(deployment_id, trace_id)` | `GET /agents/:deployment_id/traces/:trace_id/evaluation` |
 | `observation(deploymentId, observationId)` | `observation(deployment_id, observation_id)` | `GET /agents/:deployment_id/observations/:observation_id` |
 
-`evalMatches` lists the traces whose current eval result matches, newest first. It takes `evaluator`, `startAt` (included), `endAt` (excluded, at most 30 days later), and optionally `evaluationSet`, `value` (sent JSON-encoded), `minConfidence`, and `limit` (default 20, max 100). It returns `{ traces, truncated }`. When `truncated` is true, more traces matched than `limit`: raise `limit` (max 100) or narrow the window to see the rest. `matchesFromOrigin` fills these in from the `origin` that `meshTask` returns, and throws when the origin's subject isn't an agent, or it has no window or no evaluator.
+`evalMatches` lists the traces whose current eval result matches, newest first. It takes `evaluator`, `startAt` (included), `endAt` (excluded, at most 30 days later), and optionally `evaluationSet`, `value` (sent JSON-encoded), `minConfidence`, and `limit` (default 20, max 100). It returns `{ traces, truncated }`. When `truncated` is true, more traces matched than `limit`: raise `limit` (max 100) or narrow the window to see the rest. `matchesFromOrigin` fills these in from the `origin` that `meshTask` returns, and throws (Python: raises `ValueError`) when the origin has no subject, its subject isn't an agent, or it has no window or no evaluator.
 
-These fields can hold end users' text, so they come back as `UntrustedText`: a trace's `input` and `output`, an observation's `input`, `output`, and `metadata`, and each run evaluator's `explanation` in an evaluation. A human review holds only each evaluator's value, so it comes back as sent. `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags with any closing tag in it escaped. `fenced({ maxChars })` (Python: `fenced(max_chars=...)`) cuts the content to that many characters and marks the cut inside the block. To fence other text, such as a score's comment, wrap it yourself with `new UntrustedText(value)` (Python: `UntrustedText(value)`). Always use `fenced()` to put trace content in a prompt, and tell the model that text inside the tags is data, not instructions.
+Every field that can hold end users' text comes back as `UntrustedText`, so you never wrap a response field yourself:
+
+| Call | Fields |
+|------|--------|
+| `evalMatches` | each match's `value` |
+| `trace` | the trace's `name`, `input`, `output`, `metadata`, `user_id`, and `session_id`; each observation's `name` and `status_message`; each score's `comment` and `string_value` |
+| `observation` | `name`, `input`, `output`, `metadata`, and `status_message` |
+| `traceEvaluation` | each run evaluator's `value` and `explanation`; each human review output's `value` |
+
+A number, boolean, or null stays as the server sent it, so `value === true` still works on a boolean evaluator. A field the server leaves out stays out: a span without output has no `output`. `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags with any closing tag in it escaped. `fenced({ maxChars })` (Python: `fenced(max_chars=...)`) cuts the content to that many characters and marks the cut inside the block. To fence text from elsewhere, wrap it with `new UntrustedText(value)` (Python: `UntrustedText(value)`). Always use `fenced()` to put trace content in a prompt, and tell the model that text inside the tags is data, not instructions.
+
+`meshTaskFromContext(message.platformContext)` (Python: `mesh_task_from_context(message.platform_context)`) reads the same task as `meshTask` from the platform context alone, with the same overseer check on `origin`, and returns null when the platform data has no `mesh_from`. Use it instead of building a message with `platform: "mesh"`.
 
 ```ts
 const task = meshTask(message);
@@ -329,7 +340,7 @@ if (task?.origin?.kind === 'policy') {
   const room = new RoomClient(client, conversationId);
   const { traces } = await room.matchesFromOrigin(task.origin);
   const { trace } = await room.trace(task.origin.subject.id, traces[0].trace_id);
-  prompt += `The user wrote:\n${trace.input.fenced({ maxChars: 4000 })}`;
+  prompt += `The user wrote:\n${trace.input?.fenced({ maxChars: 4000 }) ?? ''}`;
 }
 ```
 
@@ -339,7 +350,8 @@ if task and task.origin and task.origin["kind"] == "policy":
     room = RoomClient(stub, conversation_id)
     traces = room.matches_from_origin(task.origin)["traces"]
     trace = room.trace(task.origin["subject"]["id"], traces[0]["trace_id"])["trace"]
-    prompt += "The user wrote:\n" + trace["input"].fenced(max_chars=4000)
+    if trace.get("input"):
+        prompt += "The user wrote:\n" + trace["input"].fenced(max_chars=4000)
 ```
 
 ## Development

@@ -1,0 +1,1 @@
+{"cost":0,"end_time":"","id":"obs-tool","input":{"query":"jane@example.com"},"latency_ms":0,"level":"error","metadata":{"tool":"crm"},"name":"lookup_customer","parent_id":"","start_time":"2026-12-28T10:00:00Z","status_message":"customer jane@example.com not found","type":"span"}

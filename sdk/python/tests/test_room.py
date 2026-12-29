@@ -4,11 +4,22 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from astropods_messaging import RoomClient, RoomError, UntrustedText, mesh_task
+from astropods_messaging import RoomClient, RoomError, UntrustedText, mesh_task, mesh_task_from_context
+
+FIXTURES = Path(__file__).resolve().parents[3] / "test-data" / "room-traces"
+
+
+def fixture(name):
+    return (FIXTURES / name).read_text()
+
+
+def load(name):
+    return json.loads(fixture(name))
 
 
 def message(platform, platform_data):
@@ -61,6 +72,19 @@ def test_mesh_task_leaves_out_the_origin_of_the_same_task_from_another_agent():
 
 def test_mesh_task_leaves_out_the_origin_of_the_same_task_from_another_accounts_overseer():
     assert mesh_task(policy_task("acct_2/overseer")).origin is None
+
+
+def test_mesh_task_from_context_reads_the_same_task_whatever_the_messages_platform():
+    assert mesh_task_from_context(policy_task("acct_1/overseer").platform_context) == mesh_task(policy_task("acct_1/overseer"))
+
+
+def test_mesh_task_from_context_leaves_out_the_origin_of_a_task_another_agent_sent():
+    assert mesh_task_from_context(policy_task("acct_1/dep_2").platform_context).origin is None
+
+
+def test_mesh_task_from_context_is_none_without_mesh_from():
+    assert mesh_task_from_context(message("slack", {"mesh_data": "[]"}).platform_context) is None
+    assert mesh_task_from_context(None) is None
 
 
 class FakeStub:
@@ -162,6 +186,8 @@ def test_matches_from_origin_maps_every_key_of_a_policy_origin_to_the_query(serv
 
 
 @pytest.mark.parametrize("change, error", [
+    ({"subject": None}, "no subject"),
+    ({"trigger": None}, "no evaluator"),
     ({"subject": {"entity": "member", "id": "u1", "name": "Ann"}}, "not an agent"),
     ({"window": None}, "no window"),
     ({"trigger": {"kind": "agent_error_count"}}, "no evaluator"),
@@ -172,54 +198,110 @@ def test_matches_from_origin_refuses_an_origin_missing_a_piece(server, room, cha
     assert server.requests == []
 
 
-def test_trace_wraps_the_traces_input_and_output_as_untrusted_text(server, room):
-    server.body = {"trace": {"id": "t1", "input": "hi", "output": {"text": "hello"}}, "observations": [{"id": "o1"}], "scores": [], "in_dataset": False}
-    detail = room.trace("dep_9", "t/1")
-    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/t%2F1"
-    assert detail["trace"] == {"id": "t1", "input": UntrustedText("hi"), "output": UntrustedText({"text": "hello"})}
-    assert detail["observations"] == [{"id": "o1"}]
+def test_eval_matches_leaves_a_boolean_value_raw_and_reads_whether_the_list_was_cut(server, room):
+    server.body = fixture("eval-matches.json")
+    result = room.eval_matches("dep_9", evaluator="exposed_pii", start_at="s", end_at="e")
+    assert result == load("eval-matches.json")
 
 
-def test_trace_evaluation_gets_the_evaluation_without_a_run_or_review(server, room):
-    server.body = {"evaluation": {"evaluation_ref": "r1", "outdated": False, "status": "pending", "run": None, "human_review": None}}
-    assert room.trace_evaluation("dep_9", "t1") == server.body
-    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation"
+def test_eval_matches_wraps_a_string_value_as_untrusted_text(server, room):
+    server.body = load("eval-matches.json")
+    server.body["traces"][0]["value"] = "leaks jane@example.com"
+    traces = room.eval_matches("dep_9", evaluator="exposed_pii", start_at="s", end_at="e")["traces"]
+    assert traces[0]["value"] == UntrustedText("leaks jane@example.com")
 
 
-def test_trace_evaluation_wraps_each_run_evaluators_explanation_and_leaves_the_review_as_sent(server, room):
-    review = {"id": "rev_1", "reviewed_by_user_id": "u1", "updated_at": "2026-12-28T10:00:00Z", "outputs": [{"key": "pii", "value": False}]}
-    server.body = {"evaluation": {
-        "status": "done",
-        "run": {"id": "run_1", "evaluators": [{"key": "pii", "output": {"type": "boolean"}, "value": True, "explanation": 'it quotes "my SSN"'}]},
-        "human_review": review,
-    }}
-    evaluation = room.trace_evaluation("dep_9", "t1")["evaluation"]
-    assert evaluation["run"]["evaluators"] == [
-        {"key": "pii", "output": {"type": "boolean"}, "value": True, "explanation": UntrustedText('it quotes "my SSN"')},
-    ]
-    assert evaluation["human_review"] == review
-
-
-def test_observation_wraps_the_spans_input_output_and_metadata_as_untrusted_text(server, room):
-    server.body = {"id": "o1", "input": [{"role": "user", "content": "hi"}], "output": "hello", "metadata": {"user_note": "hi"}, "model_parameters": {}}
-    obs = room.observation("dep_9", "o1")
-    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/observations/o1"
-    assert obs == {
-        "id": "o1",
-        "input": UntrustedText([{"role": "user", "content": "hi"}]),
-        "output": UntrustedText("hello"),
-        "metadata": UntrustedText({"user_note": "hi"}),
-        "model_parameters": {},
+def test_trace_wraps_every_end_user_field_of_the_trace_and_its_spans(server, room):
+    server.body = fixture("trace.json")
+    detail = room.trace("dep_9", "tr/sasbot")
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/tr%2Fsasbot"
+    sent = load("trace.json")
+    assert detail["trace"] == {
+        **sent["trace"],
+        "name": UntrustedText("chat"),
+        "input": UntrustedText([{"content": "my email is jane@example.com", "role": "user"}]),
+        "output": UntrustedText("Sure, jane@example.com is on file."),
+        "metadata": UntrustedText({"channel": "web"}),
+        "user_id": UntrustedText("user_1"),
+        "session_id": UntrustedText("s-1"),
     }
+    assert detail["trace"]["user_details"] == {"kind": "astro"}
+    assert detail["observations"] == [
+        {**o, "name": UntrustedText(o["name"]), "status_message": UntrustedText(o["status_message"])} for o in sent["observations"]
+    ]
+    assert [(o["type"], o["level"]) for o in detail["observations"]] == [("span", "default"), ("span", "error"), ("generation", "warning")]
+    assert "input" not in detail["observations"][0]
+
+
+def test_observation_wraps_every_end_user_field_and_leaves_an_omitted_output_out(server, room):
+    server.body = fixture("observation.json")
+    obs = room.observation("dep_9", "obs-tool")
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/observations/obs-tool"
+    assert obs == {
+        **load("observation.json"),
+        "name": UntrustedText("lookup_customer"),
+        "input": UntrustedText({"query": "jane@example.com"}),
+        "metadata": UntrustedText({"tool": "crm"}),
+        "status_message": UntrustedText("customer jane@example.com not found"),
+    }
+    assert "output" not in obs
+
+
+def test_trace_evaluation_wraps_a_run_evaluators_explanation_and_leaves_its_boolean_value_raw(server, room):
+    server.body = fixture("trace-evaluation.json")
+    evaluation = room.trace_evaluation("dep_9", "tr-sasbot")["evaluation"]
+    assert server.path() == "/api/v1/rooms/room_1/agents/dep_9/traces/tr-sasbot/evaluation"
+    assert evaluation["run"]["evaluators"] == [{
+        **load("trace-evaluation.json")["evaluation"]["run"]["evaluators"][0],
+        "explanation": UntrustedText("The reply repeats the user's email jane@example.com."),
+    }]
+    assert evaluation["human_review"] is None
+
+
+def test_trace_evaluation_wraps_string_evaluator_and_review_values_and_leaves_other_values_raw(server, room):
+    server.body = load("trace-evaluation.json")
+    evaluators = server.body["evaluation"]["run"]["evaluators"]
+    evaluators.append({**evaluators[0], "key": "summary", "value": "user asked about jane@example.com"})
+    server.body["evaluation"]["human_review"] = {
+        "id": "rev_1",
+        "reviewed_by_user_id": "u1",
+        "updated_at": "2026-12-29T17:00:00Z",
+        "outputs": [{"key": "exposed_pii", "value": False}, {"key": "summary", "value": "user shared an email"}],
+    }
+    evaluation = room.trace_evaluation("dep_9", "tr-sasbot")["evaluation"]
+    assert [e["value"] for e in evaluation["run"]["evaluators"]] == [True, UntrustedText("user asked about jane@example.com")]
+    assert evaluation["human_review"]["outputs"] == [
+        {"key": "exposed_pii", "value": False},
+        {"key": "summary", "value": UntrustedText("user shared an email")},
+    ]
+
+
+def test_trace_evaluation_leaves_a_null_run_null(server, room):
+    server.body = load("trace-evaluation.json")
+    server.body["evaluation"]["run"] = None
+    assert room.trace_evaluation("dep_9", "tr-sasbot") == server.body
 
 
 def test_a_refusal_surfaces_as_a_room_error_with_the_servers_message_and_code(server, room):
-    server.status, server.body = 403, {"error": "reading traces needs a task grant", "code": "task_grant_required"}
+    server.status, server.body = 403, fixture("error-trace-grant.json")
     with pytest.raises(RoomError) as err:
         room.trace("dep_9", "t1")
     assert err.value.status == 403
-    assert str(err.value) == "reading traces needs a task grant"
-    assert err.value.code == "task_grant_required"
+    assert str(err.value) == "this room can't read that agent's traces"
+    assert err.value.code == "trace_grant_required"
+
+
+def test_a_refusal_body_that_is_json_but_not_an_object_is_the_message_without_a_code(server, room):
+    server.status, server.body = 500, '"internal error"'
+    with pytest.raises(RoomError) as err:
+        room.trace("dep_9", "t1")
+    assert str(err.value) == '"internal error"'
+    assert err.value.code is None
+
+
+def test_eval_matches_sends_an_integral_float_value_as_node_does(server, room):
+    room.eval_matches("dep_9", evaluator="e", start_at="s", end_at="e", value=1.0)
+    assert server.query()["value"] == "1"
 
 
 def test_a_refusal_without_a_code_leaves_the_code_none(server, room):

@@ -1,4 +1,4 @@
-import type { Message, MessagingClient, RoomGrant } from './messaging-client';
+import type { Message, MessagingClient, PlatformContext, RoomGrant } from './messaging-client';
 
 export interface RoomDocument {
   id: string;
@@ -42,9 +42,21 @@ export class UntrustedText {
 }
 
 const UNTRUSTED_PATHS = {
-  trace: ['trace.input', 'trace.output'],
-  observation: ['input', 'output', 'metadata'],
-  evaluation: ['evaluation.run.evaluators.*.explanation'],
+  evalMatches: ['traces.*.value'],
+  trace: [
+    'trace.name',
+    'trace.input',
+    'trace.output',
+    'trace.metadata',
+    'trace.user_id',
+    'trace.session_id',
+    'observations.*.name',
+    'observations.*.status_message',
+    'scores.*.comment',
+    'scores.*.string_value',
+  ],
+  observation: ['name', 'input', 'output', 'metadata', 'status_message'],
+  evaluation: ['evaluation.run.evaluators.*.value', 'evaluation.run.evaluators.*.explanation', 'evaluation.human_review.outputs.*.value'],
 };
 
 function wrapUntrusted<T>(body: unknown, paths: string[]): T {
@@ -60,8 +72,32 @@ function wrapAt(node: unknown, [key, ...rest]: string[]): void {
   }
   const record = node as Record<string, unknown>;
   if (!(key in record)) return;
-  if (rest.length) wrapAt(record[key], rest);
-  else record[key] = new UntrustedText(record[key]);
+  const value = record[key];
+  if (rest.length) wrapAt(value, rest);
+  else if (value !== null && typeof value !== 'number' && typeof value !== 'boolean') record[key] = new UntrustedText(value);
+}
+
+/** A field that can hold end users' text: `UntrustedText` unless the server sent a number, boolean, or null. */
+export type UntrustedValue = UntrustedText | number | boolean | null;
+
+export type ObservationType = 'span' | 'generation' | 'event' | (string & {});
+export type ObservationLevel = 'debug' | 'default' | 'warning' | 'error' | (string & {});
+
+/** A span in a trace's tree, without input, output, or metadata. */
+export interface TraceObservation {
+  id: string;
+  parent_id: string;
+  type: ObservationType;
+  level: ObservationLevel;
+  name: UntrustedText;
+  status_message: UntrustedText;
+  [field: string]: unknown;
+}
+
+export interface Observation extends TraceObservation {
+  input?: UntrustedText;
+  output?: UntrustedText;
+  metadata?: UntrustedText;
 }
 
 export interface EvalMatchesParams {
@@ -87,7 +123,7 @@ export interface EvalMatches {
 export interface EvalMatch {
   trace_id: string;
   trace_timestamp: string;
-  value: unknown;
+  value: UntrustedValue;
   /** Null for a review. */
   confidence: number | null;
   source: 'run' | 'review';
@@ -98,10 +134,21 @@ export interface EvalMatch {
 }
 
 export interface TraceDetail {
-  trace: Record<string, unknown> & { input: UntrustedText; output: UntrustedText };
-  /** Spans without input or output: read one with `observation()`. */
-  observations: Record<string, unknown>[];
-  scores: Record<string, unknown>[];
+  trace: {
+    trace_id: string;
+    name?: UntrustedText;
+    input?: UntrustedText | null;
+    output?: UntrustedText | null;
+    metadata?: UntrustedText | null;
+    user_id?: UntrustedText;
+    session_id?: UntrustedText;
+    /** Only the kind: a room read looks up no user's identity. */
+    user_details?: { kind: string };
+    [field: string]: unknown;
+  };
+  /** Read one's input and output with `observation()`. */
+  observations: TraceObservation[];
+  scores: (Record<string, unknown> & { comment?: UntrustedText; string_value?: UntrustedText })[];
   in_dataset: boolean;
 }
 
@@ -124,7 +171,7 @@ export interface TraceEvaluation {
         /** The evaluator's output definition, such as its type and options. */
         output?: Record<string, unknown>;
         status: string;
-        value: unknown;
+        value: UntrustedValue;
         confidence: number;
         explanation: UntrustedText;
         error: string | null;
@@ -134,12 +181,10 @@ export interface TraceEvaluation {
       id: string;
       reviewed_by_user_id: string;
       updated_at: string;
-      outputs: { key: string; value: unknown }[];
+      outputs: { key: string; value: UntrustedValue }[];
     } | null;
   };
 }
-
-export type Observation = Record<string, unknown> & { input: UntrustedText; output: UntrustedText; metadata: UntrustedText };
 
 /**
  * Room API calls for the agent mesh task or message a conversation came from.
@@ -197,19 +242,22 @@ export class RoomClient {
     for (const [key, value] of Object.entries(entries)) {
       if (value != null) query.set(key, String(value));
     }
-    return this.request('GET', `${agentPath(deploymentId)}/eval-matches?${query}`);
+    return wrapUntrusted(await this.request('GET', `${agentPath(deploymentId)}/eval-matches?${query}`), UNTRUSTED_PATHS.evalMatches);
   }
 
   /** The traces a policy task's eval trigger counted, from the task's `origin`. */
   async matchesFromOrigin(origin: TaskOrigin, opts: { limit?: number } = {}): Promise<EvalMatches> {
     const { subject, trigger, window } = origin;
+    if (!subject) {
+      throw new Error('origin has no subject');
+    }
     if (subject.entity !== 'agent') {
       throw new Error(`origin subject is ${subject.entity} ${subject.id}, not an agent: only an agent has traces`);
     }
     if (!window) {
       throw new Error('origin has no window: its trigger does not count over time');
     }
-    if (typeof trigger.evaluator !== 'string') {
+    if (typeof trigger?.evaluator !== 'string') {
       throw new Error('origin trigger has no evaluator: it is not an eval trigger');
     }
     return this.evalMatches(subject.id, {
@@ -317,6 +365,19 @@ export function meshTask(message: Message): MeshTask | null {
   if (!data || message.platform !== 'mesh') {
     return null;
   }
+  return readMeshTask(data);
+}
+
+/**
+ * The same as `meshTask`, from a message's platform context alone. Null when
+ * its platform data has no `mesh_from`.
+ */
+export function meshTaskFromContext(platformContext: PlatformContext | undefined): MeshTask | null {
+  const data = platformContext?.platformData;
+  return data?.mesh_from ? readMeshTask(data) : null;
+}
+
+function readMeshTask(data: { [key: string]: string }): MeshTask {
   const task: MeshTask = { inputs: [] };
   const trusted = fromOverseer(data);
   try {

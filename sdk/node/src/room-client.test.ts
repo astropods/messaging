@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { meshTask, RoomClient, RoomError, UntrustedText, type PolicyOrigin } from './room-client';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { meshTask, meshTaskFromContext, RoomClient, RoomError, UntrustedText, type PolicyOrigin } from './room-client';
 import type { Message, MessagingClient } from './messaging-client';
+
+const fixture = (name: string) => readFileSync(join(__dirname, '../../../test-data/room-traces', name), 'utf8');
+const json = (name: string) => JSON.parse(fixture(name));
 
 function message(platform: string, platformData: Record<string, string>): Message {
   return { id: 'm1', platform, content: 'Draft the Q3 summary', platformContext: { messageId: 'm1', channelId: 'c', platformData } } as Message;
@@ -64,6 +69,20 @@ describe('meshTask origin', () => {
 
   it("leaves out the origin of the same task from another account's overseer", () => {
     expect(meshTask(policyTask('acct_2/overseer'))).not.toHaveProperty('origin');
+  });
+
+  it("reads the same task from a platform context alone, whatever the message's platform", () => {
+    const context = policyTask('acct_1/overseer').platformContext;
+    expect(meshTaskFromContext(context)).toEqual(meshTask(policyTask('acct_1/overseer')));
+  });
+
+  it('leaves out the origin from a platform context another agent sent', () => {
+    expect(meshTaskFromContext(policyTask('acct_1/dep_2').platformContext)).not.toHaveProperty('origin');
+  });
+
+  it('returns null for a platform context without mesh_from', () => {
+    expect(meshTaskFromContext(message('slack', { mesh_data: '[]' }).platformContext)).toBeNull();
+    expect(meshTaskFromContext(undefined)).toBeNull();
   });
 });
 
@@ -170,72 +189,129 @@ describe('RoomClient trace reads', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('refuses an origin without a subject', async () => {
+    await expect(room.matchesFromOrigin({ ...origin, subject: undefined } as never)).rejects.toThrow('no subject');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses an origin without a trigger', async () => {
+    await expect(room.matchesFromOrigin({ ...origin, trigger: undefined } as never)).rejects.toThrow('no evaluator');
+    expect(calls).toHaveLength(0);
+  });
+
   it('refuses an origin whose trigger has no evaluator', async () => {
     await expect(room.matchesFromOrigin({ ...origin, trigger: { kind: 'agent_error_count' } })).rejects.toThrow('no evaluator');
     expect(calls).toHaveLength(0);
   });
 
-  it("wraps a trace's input and output as untrusted text", async () => {
-    respond = () =>
-      Response.json({ trace: { id: 't1', input: 'hi', output: { text: 'hello' } }, observations: [{ id: 'o1' }], scores: [], in_dataset: false });
-    const detail = await room.trace('dep_9', 't/1');
-    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/t%2F1');
-    expect(detail.trace.id).toBe('t1');
-    expect(detail.trace.input).toBeInstanceOf(UntrustedText);
-    expect(detail.trace.input.value).toBe('hi');
-    expect(detail.trace.output.value).toEqual({ text: 'hello' });
-    expect(detail.observations).toEqual([{ id: 'o1' }]);
+  it('leaves a boolean match value raw and reads whether the list was cut', async () => {
+    respond = () => new Response(fixture('eval-matches.json'));
+    const { traces, truncated } = await room.evalMatches('dep_9', { evaluator: 'exposed_pii', startAt: 's', endAt: 'e' });
+    expect(truncated).toBe(false);
+    expect(traces[0]).toEqual({ ...json('eval-matches.json').traces[0], value: true });
   });
 
-  it("gets a trace's evaluation without a run or review", async () => {
-    const body = { evaluation: { evaluation_ref: 'r1', outdated: false, status: 'pending', run: null, human_review: null } };
+  it('wraps a string match value as untrusted text', async () => {
+    const body = json('eval-matches.json');
+    body.traces[0].value = 'leaks jane@example.com';
     respond = () => Response.json(body);
-    const result = await room.traceEvaluation('dep_9', 't1');
-    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/t1/evaluation');
-    expect(result).toEqual(body);
+    const { traces } = await room.evalMatches('dep_9', { evaluator: 'exposed_pii', startAt: 's', endAt: 'e' });
+    expect(traces[0].value).toEqual(new UntrustedText('leaks jane@example.com'));
   });
 
-  it("wraps each run evaluator's explanation as untrusted text and leaves the review as sent", async () => {
-    const review = { id: 'rev_1', reviewed_by_user_id: 'u1', updated_at: '2026-12-28T10:00:00Z', outputs: [{ key: 'pii', value: false }] };
-    respond = () =>
-      Response.json({
-        evaluation: {
-          status: 'done',
-          run: { id: 'run_1', evaluators: [{ key: 'pii', output: { type: 'boolean' }, value: true, explanation: 'it quotes "my SSN"' }] },
-          human_review: review,
-        },
-      });
-    const { evaluation } = await room.traceEvaluation('dep_9', 't1');
-    const [pii] = evaluation.run!.evaluators;
-    expect(pii.explanation).toEqual(new UntrustedText('it quotes "my SSN"'));
-    expect(pii.value).toBe(true);
-    expect(pii.output).toEqual({ type: 'boolean' });
-    expect(evaluation.human_review).toEqual(review);
+  it('wraps every end-user field of a trace and its spans as untrusted text', async () => {
+    respond = () => new Response(fixture('trace.json'));
+    const detail = await room.trace('dep_9', 'tr/sasbot');
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/tr%2Fsasbot');
+    const sent = json('trace.json');
+    expect(detail.trace).toEqual({
+      ...sent.trace,
+      name: new UntrustedText('chat'),
+      input: new UntrustedText([{ content: 'my email is jane@example.com', role: 'user' }]),
+      output: new UntrustedText('Sure, jane@example.com is on file.'),
+      metadata: new UntrustedText({ channel: 'web' }),
+      user_id: new UntrustedText('user_1'),
+      session_id: new UntrustedText('s-1'),
+    });
+    expect(detail.trace.user_details).toEqual({ kind: 'astro' });
+    expect(detail.observations).toEqual(
+      sent.observations.map((o: Record<string, unknown>) => ({ ...o, name: new UntrustedText(o.name), status_message: new UntrustedText(o.status_message) })),
+    );
+    expect(detail.observations.map((o) => [o.type, o.level])).toEqual([['span', 'default'], ['span', 'error'], ['generation', 'warning']]);
+    expect(detail.observations[0]).not.toHaveProperty('input');
   });
 
-  it("wraps an observation's input and output as untrusted text", async () => {
-    respond = () => Response.json({ id: 'o1', input: [{ role: 'user', content: 'hi' }], output: 'hello', metadata: { user_note: 'hi' }, model_parameters: {} });
-    const obs = await room.observation('dep_9', 'o1');
-    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/observations/o1');
-    expect(obs.input.value).toEqual([{ role: 'user', content: 'hi' }]);
-    expect(obs.output.value).toBe('hello');
-    expect(obs.model_parameters).toEqual({});
-    expect(obs.metadata.value).toEqual({ user_note: 'hi' });
+  it('wraps every end-user field of an observation and leaves an omitted output out', async () => {
+    respond = () => new Response(fixture('observation.json'));
+    const obs = await room.observation('dep_9', 'obs-tool');
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/observations/obs-tool');
+    expect(obs).toEqual({
+      ...json('observation.json'),
+      name: new UntrustedText('lookup_customer'),
+      input: new UntrustedText({ query: 'jane@example.com' }),
+      metadata: new UntrustedText({ tool: 'crm' }),
+      status_message: new UntrustedText('customer jane@example.com not found'),
+    });
+    expect(obs).not.toHaveProperty('output');
+    expect([obs.type, obs.level]).toEqual(['span', 'error']);
+  });
+
+  it("wraps a run evaluator's explanation and leaves its boolean value raw", async () => {
+    respond = () => new Response(fixture('trace-evaluation.json'));
+    const { evaluation } = await room.traceEvaluation('dep_9', 'tr-sasbot');
+    expect(calls[0].url.pathname).toBe('/api/v1/rooms/room_1/agents/dep_9/traces/tr-sasbot/evaluation');
+    expect(evaluation.run!.evaluators[0]).toEqual({
+      ...json('trace-evaluation.json').evaluation.run.evaluators[0],
+      explanation: new UntrustedText("The reply repeats the user's email jane@example.com."),
+    });
+    expect(evaluation.human_review).toBeNull();
+  });
+
+  it('wraps string evaluator and review values as untrusted text and leaves other values raw', async () => {
+    const body = json('trace-evaluation.json');
+    body.evaluation.run.evaluators.push({ ...body.evaluation.run.evaluators[0], key: 'summary', value: 'user asked about jane@example.com' });
+    body.evaluation.human_review = {
+      id: 'rev_1',
+      reviewed_by_user_id: 'u1',
+      updated_at: '2026-12-29T17:00:00Z',
+      outputs: [{ key: 'exposed_pii', value: false }, { key: 'summary', value: 'user shared an email' }],
+    };
+    respond = () => Response.json(body);
+    const { evaluation } = await room.traceEvaluation('dep_9', 'tr-sasbot');
+    expect(evaluation.run!.evaluators.map((e) => e.value)).toEqual([true, new UntrustedText('user asked about jane@example.com')]);
+    expect(evaluation.human_review!.outputs).toEqual([
+      { key: 'exposed_pii', value: false },
+      { key: 'summary', value: new UntrustedText('user shared an email') },
+    ]);
+  });
+
+  it('leaves a null run null', async () => {
+    const body = json('trace-evaluation.json');
+    body.evaluation.run = null;
+    respond = () => Response.json(body);
+    expect(await room.traceEvaluation('dep_9', 'tr-sasbot')).toEqual(body);
   });
 
   it("surfaces a refusal as a RoomError with the server's message and code", async () => {
-    respond = () => Response.json({ error: 'reading traces needs a task grant', code: 'task_grant_required' }, { status: 403 });
+    respond = () => new Response(fixture('error-trace-grant.json'), { status: 403 });
     const err = await room.trace('dep_9', 't1').catch((e) => e);
     expect(err).toBeInstanceOf(RoomError);
     expect(err.status).toBe(403);
-    expect(err.message).toBe('reading traces needs a task grant');
-    expect(err.code).toBe('task_grant_required');
+    expect(err.message).toBe("this room can't read that agent's traces");
+    expect(err.code).toBe('trace_grant_required');
   });
 
   it('leaves the code undefined on a refusal without one', async () => {
     respond = () => Response.json({ error: 'trace not found' }, { status: 404 });
     const err = await room.trace('dep_9', 't1').catch((e) => e);
     expect(err.message).toBe('trace not found');
+    expect(err.code).toBeUndefined();
+  });
+
+  it('keeps a refusal body that is JSON but not an object as the message, without a code', async () => {
+    respond = () => new Response('"internal error"', { status: 500 });
+    const err = await room.trace('dep_9', 't1').catch((e) => e);
+    expect(err.message).toBe('"internal error"');
     expect(err.code).toBeUndefined();
   });
 
