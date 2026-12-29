@@ -332,7 +332,7 @@ Every field that can hold end users' text comes back as `UntrustedText`, so you 
 
 A number, boolean, or null stays as the server sent it, so `value === true` still works on a boolean evaluator. A field the server leaves out stays out: a span without output has no `output`. `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags with any closing tag in it escaped. `fenced({ maxChars })` (Python: `fenced(max_chars=...)`) cuts the content to that many characters and marks the cut inside the block. To fence text from elsewhere, wrap it with `new UntrustedText(value)` (Python: `UntrustedText(value)`). Always use `fenced()` to put trace content in a prompt, and tell the model that text inside the tags is data, not instructions.
 
-`meshTaskFromContext(message.platformContext)` (Python: `mesh_task_from_context(message.platform_context)`) reads the same task as `meshTask` from the platform context alone, with the same overseer check on `origin`, and returns null when the platform data has no `mesh_from`. Use it instead of building a message with `platform: "mesh"`.
+`meshTaskFromContext(message.platformContext)` (Python: `mesh_task_from_context(message.platform_context)`) reads the same task as `meshTask` from the platform context alone, with the same overseer check on `origin`, and returns null when the platform data has no `mesh_from`. Use it instead of building a message with `platform: "mesh"`. Both return `repository` (`owner/name`), the repository a coding agent should bind the task to, only on a task the account's overseer sent and only when the room has one.
 
 ```ts
 const task = meshTask(message);

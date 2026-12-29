@@ -35,6 +35,42 @@ describe('meshTask', () => {
   });
 });
 
+describe('meshTask repository', () => {
+  function repoTask(from: string, metadata?: string): Message {
+    return message('mesh', {
+      mesh_from: from,
+      mesh_to: 'acct_1/dep_1',
+      mesh_data: '[{"room_task_id":"rt_1","inputs":[{"id":"a1","name":"spec.md","content_type":"text/markdown"}]}]',
+      ...(metadata === undefined ? {} : { mesh_metadata: metadata }),
+    });
+  }
+  const metadata = '{"on_behalf_of":{"kind":"user","id":"user-1"},"room_task_id":"rt_1","repository":"acme/web"}';
+
+  it("reads the repository of a task the account's overseer sent", () => {
+    expect(meshTask(repoTask('acct_1/overseer', metadata))?.repository).toBe('acme/web');
+    expect(meshTaskFromContext(repoTask('acct_1/overseer', metadata).platformContext)?.repository).toBe('acme/web');
+  });
+
+  it('leaves out the repository of the same task from another agent', () => {
+    const task = meshTask(repoTask('acct_1/dep_2', metadata));
+    expect(task).not.toHaveProperty('repository');
+    expect(task?.onBehalfOf).toEqual({ kind: 'user', id: 'user-1' });
+  });
+
+  it('reads the rest of the task without a repository when the metadata is missing', () => {
+    expect(meshTask(repoTask('acct_1/overseer'))).toEqual({
+      roomTaskId: 'rt_1',
+      inputs: [{ id: 'a1', name: 'spec.md', contentType: 'text/markdown' }],
+    });
+  });
+
+  it('reads the rest of the task without a repository when the metadata is malformed', () => {
+    const task = meshTask(repoTask('acct_1/overseer', '{"repository":'));
+    expect(task?.inputs).toHaveLength(1);
+    expect(task).not.toHaveProperty('repository');
+  });
+});
+
 describe('meshTask origin', () => {
   const origin = {
     kind: 'policy',

@@ -340,6 +340,8 @@ export interface MeshTask {
   onBehalfOf?: { kind: 'user' | 'agent' | 'policy'; id: string };
   /** Set only on a task the account's overseer sent. */
   origin?: TaskOrigin;
+  /** The room's repository, as `owner/name`. Set only on a task the account's overseer sent. */
+  repository?: string;
 }
 
 // The broker sets mesh_from from the sender's credential, and only the
@@ -393,6 +395,7 @@ function readMeshTask(data: { [key: string]: string }): MeshTask {
       task.onBehalfOf = { kind: metadata.on_behalf_of.kind, id: metadata.on_behalf_of.id };
     }
     task.roomTaskId ??= metadata?.room_task_id;
+    if (trusted && typeof metadata?.repository === 'string') task.repository = metadata.repository;
   } catch {
     return task;
   }

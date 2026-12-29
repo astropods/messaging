@@ -74,6 +74,41 @@ def test_mesh_task_leaves_out_the_origin_of_the_same_task_from_another_accounts_
     assert mesh_task(policy_task("acct_2/overseer")).origin is None
 
 
+def repo_task(sender, metadata=None):
+    data = {
+        "mesh_from": sender,
+        "mesh_to": "acct_1/dep_1",
+        "mesh_data": '[{"room_task_id":"rt_1","inputs":[{"id":"a1","name":"spec.md","content_type":"text/markdown"}]}]',
+    }
+    if metadata is not None:
+        data["mesh_metadata"] = metadata
+    return message("mesh", data)
+
+
+REPO_METADATA = '{"on_behalf_of":{"kind":"user","id":"user-1"},"room_task_id":"rt_1","repository":"acme/web"}'
+
+
+def test_mesh_task_reads_the_repository_of_a_task_the_accounts_overseer_sent():
+    assert mesh_task(repo_task("acct_1/overseer", REPO_METADATA)).repository == "acme/web"
+    assert mesh_task_from_context(repo_task("acct_1/overseer", REPO_METADATA).platform_context).repository == "acme/web"
+
+
+def test_mesh_task_leaves_out_the_repository_of_the_same_task_from_another_agent():
+    task = mesh_task(repo_task("acct_1/dep_2", REPO_METADATA))
+    assert task.repository is None
+    assert task.on_behalf_of == {"kind": "user", "id": "user-1"}
+
+
+def test_mesh_task_reads_the_rest_of_the_task_without_a_repository_when_the_metadata_is_missing():
+    task = mesh_task(repo_task("acct_1/overseer"))
+    assert (task.room_task_id, len(task.inputs), task.repository) == ("rt_1", 1, None)
+
+
+def test_mesh_task_reads_the_rest_of_the_task_without_a_repository_when_the_metadata_is_malformed():
+    task = mesh_task(repo_task("acct_1/overseer", '{"repository":'))
+    assert (task.room_task_id, len(task.inputs), task.repository) == ("rt_1", 1, None)
+
+
 def test_mesh_task_from_context_reads_the_same_task_whatever_the_messages_platform():
     assert mesh_task_from_context(policy_task("acct_1/overseer").platform_context) == mesh_task(policy_task("acct_1/overseer"))
 

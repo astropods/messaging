@@ -243,6 +243,9 @@ class MeshTask:
     # "kind" first: another creator may add its own. Set only on a task the
     # account's overseer sent.
     origin: Optional[dict] = None
+    # The room's repository, as "owner/name". Set only on a task the account's
+    # overseer sent.
+    repository: Optional[str] = None
 
 
 # The broker sets mesh_from from the sender's credential, and only the
@@ -287,6 +290,8 @@ def _read_mesh_task(data: dict) -> MeshTask:
         metadata = json.loads(data.get("mesh_metadata", "{}"))
         task.on_behalf_of = metadata.get("on_behalf_of")
         task.room_task_id = task.room_task_id or metadata.get("room_task_id")
+        if trusted and isinstance(metadata.get("repository"), str):
+            task.repository = metadata["repository"]
     except (ValueError, AttributeError):
         pass
     return task

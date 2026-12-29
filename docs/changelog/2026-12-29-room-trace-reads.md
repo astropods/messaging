@@ -20,7 +20,7 @@ A room task's agent can now read the traces of another agent in its room. `RoomC
 
 Every field that can hold end users' text comes back as `UntrustedText`: a match's `value`; a trace's `name`, `input`, `output`, `metadata`, `user_id`, and `session_id`; each span's `name` and `status_message`; each score's `comment` and `string_value`; an observation's `name`, `input`, `output`, `metadata`, and `status_message`; and each run evaluator's `value` and `explanation` and each human review output's `value`. Its `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags. `fenced({ maxChars })` caps the content. `new UntrustedText(value)` fences text from elsewhere.
 
-`meshTaskFromContext(platformContext)` (Python: `mesh_task_from_context`) reads a mesh task from a message's platform context alone, with the same overseer check on `origin` as `meshTask`.
+`meshTaskFromContext(platformContext)` (Python: `mesh_task_from_context`) reads a mesh task from a message's platform context alone, with the same overseer check on `origin` as `meshTask`. Both now return `repository` (`owner/name`), the room's repository that a coding agent should bind the task to, read from the task's `mesh_metadata` only when the account's overseer sent it, under the same trust rule as `origin`.
 
 ```ts
 const { traces } = await room.matchesFromOrigin(task.origin);
