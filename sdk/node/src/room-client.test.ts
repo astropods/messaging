@@ -223,12 +223,28 @@ describe('RoomClient trace reads', () => {
     expect(obs.metadata.value).toEqual({ user_note: 'hi' });
   });
 
-  it("surfaces a refusal as a RoomError with the server's message", async () => {
-    respond = () => Response.json({ error: 'reading traces needs a task grant' }, { status: 403 });
+  it("surfaces a refusal as a RoomError with the server's message and code", async () => {
+    respond = () => Response.json({ error: 'reading traces needs a task grant', code: 'task_grant_required' }, { status: 403 });
     const err = await room.trace('dep_9', 't1').catch((e) => e);
     expect(err).toBeInstanceOf(RoomError);
     expect(err.status).toBe(403);
     expect(err.message).toBe('reading traces needs a task grant');
+    expect(err.code).toBe('task_grant_required');
+  });
+
+  it('leaves the code undefined on a refusal without one', async () => {
+    respond = () => Response.json({ error: 'trace not found' }, { status: 404 });
+    const err = await room.trace('dep_9', 't1').catch((e) => e);
+    expect(err.message).toBe('trace not found');
+    expect(err.code).toBeUndefined();
+  });
+
+  it('keeps a refusal body that is not JSON as the message, without a code', async () => {
+    respond = () => new Response('bad gateway', { status: 502 });
+    const err = await room.trace('dep_9', 't1').catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.message).toBe('bad gateway');
+    expect(err.code).toBeUndefined();
   });
 });
 

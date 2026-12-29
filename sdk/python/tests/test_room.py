@@ -86,7 +86,7 @@ def server(monkeypatch):
 
     def urlopen(req, timeout):
         state.requests.append(req)
-        data = json.dumps(state.body).encode()
+        data = state.body.encode() if isinstance(state.body, str) else json.dumps(state.body).encode()
         if state.status >= 400:
             raise urllib.error.HTTPError(req.full_url, state.status, "refused", {}, io.BytesIO(data))
         return FakeResponse(data)
@@ -213,12 +213,30 @@ def test_observation_wraps_the_spans_input_output_and_metadata_as_untrusted_text
     }
 
 
-def test_a_refusal_surfaces_as_a_room_error_with_the_servers_message(server, room):
-    server.status, server.body = 403, {"error": "reading traces needs a task grant"}
+def test_a_refusal_surfaces_as_a_room_error_with_the_servers_message_and_code(server, room):
+    server.status, server.body = 403, {"error": "reading traces needs a task grant", "code": "task_grant_required"}
     with pytest.raises(RoomError) as err:
         room.trace("dep_9", "t1")
     assert err.value.status == 403
     assert str(err.value) == "reading traces needs a task grant"
+    assert err.value.code == "task_grant_required"
+
+
+def test_a_refusal_without_a_code_leaves_the_code_none(server, room):
+    server.status, server.body = 404, {"error": "trace not found"}
+    with pytest.raises(RoomError) as err:
+        room.trace("dep_9", "t1")
+    assert str(err.value) == "trace not found"
+    assert err.value.code is None
+
+
+def test_a_refusal_body_that_is_not_json_is_the_message_without_a_code(server, room):
+    server.status, server.body = 502, "bad gateway"
+    with pytest.raises(RoomError) as err:
+        room.trace("dep_9", "t1")
+    assert err.value.status == 502
+    assert str(err.value) == "bad gateway"
+    assert err.value.code is None
 
 
 def test_fenced_keeps_a_string_as_is():

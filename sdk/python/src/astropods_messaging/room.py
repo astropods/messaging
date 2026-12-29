@@ -13,9 +13,10 @@ from .astro.messaging.v1.service_pb2 import RoomGrantRequest
 
 
 class RoomError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, code: Optional[str] = None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -193,11 +194,13 @@ class RoomClient:
                 text = res.read().decode()
         except urllib.error.HTTPError as err:
             text = err.read().decode()
+            message, code = text, None
             try:
-                message = json.loads(text).get("error", text)
+                body = json.loads(text)
+                message, code = body.get("error", text), body.get("code")
             except ValueError:
-                message = text
-            raise RoomError(err.code, message) from None
+                pass
+            raise RoomError(err.code, message, code) from None
         return json.loads(text) if text else {}
 
 

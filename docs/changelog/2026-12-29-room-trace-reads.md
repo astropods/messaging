@@ -10,6 +10,14 @@ A room task's agent can now read the traces of another agent in its room. `RoomC
 | `traceEvaluation` | `trace_evaluation` | A trace's evaluation: its run and human review |
 | `observation` | `observation` | One span in full |
 
+`RoomError` gains an optional `code`, read from the server's `{ error, code }` body. A trace read's `403` carries one of these:
+
+| Code | When |
+|------|------|
+| `task_grant_required` | The grant is a room chat's message grant, not a task grant |
+| `task_not_active` | The grant's task isn't this agent's, or it is finished |
+| `trace_grant_required` | The room has no trace grant for that agent |
+
 The fields that can hold end users' text come back as `UntrustedText`: a trace's `input` and `output`, an observation's `input`, `output`, and `metadata`, and each run evaluator's `explanation`. Its `value` holds the raw content, and `fenced()` returns it inside `<untrusted_trace_content>` tags. `fenced({ maxChars })` caps the content. `new UntrustedText(value)` fences any other text.
 
 ```ts
@@ -30,6 +38,8 @@ Each SDK keeps one list of untrusted field paths per response, such as `evaluati
 
 `fenced()` takes an optional cap, because a trace can be far larger than a prompt has room for. It cuts the raw content first, adds a `[truncated: showing N of M characters]` line, and escapes last. Escaping runs on the cut text, so a cut can't split an escape and leave a bare closing tag, and the marker line sits between any half tag at the cut and the fence's own closing tag. The cap counts characters (code points) in both SDKs, so a cut never splits an emoji in Node.
 
+Codes let an agent tell the refusals apart without matching on the message, which the server may reword. An agent that gets `task_grant_required` was called from a chat and can ask for a task instead, while `trace_grant_required` needs a person to add the room's trace grant. The request helper reads `code` wherever it already reads `error`, so every room call gets it, and a body without one leaves it unset.
+
 # Limitations
 
 - Observations in a `trace` response have no input or output. Read one with `observation`.
@@ -39,4 +49,4 @@ Each SDK keeps one list of untrusted field paths per response, such as `evaluati
 
 # Migration
 
-None. The calls and `UntrustedText` are new.
+None. The calls and `UntrustedText` are new, and `RoomError`'s new `code` is optional, so existing callers see no change.

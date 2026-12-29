@@ -16,7 +16,7 @@ export interface RoomTask {
 }
 
 export class RoomError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string) {
     super(message);
   }
 }
@@ -245,10 +245,13 @@ export class RoomClient {
     const text = await res.text();
     if (!res.ok) {
       let message = text;
+      let code: string | undefined;
       try {
-        message = JSON.parse(text).error ?? text;
+        const body = JSON.parse(text);
+        message = body.error ?? text;
+        code = body.code;
       } catch {}
-      throw new RoomError(res.status, message);
+      throw new RoomError(res.status, message, code);
     }
     return (text ? JSON.parse(text) : {}) as T;
   }

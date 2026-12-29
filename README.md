@@ -303,6 +303,14 @@ SDK source lives in `sdk/python/`. Published to PyPI as `astropods-messaging`.
 
 A room task's agent can read the traces of another agent in its room, when the room has a trace grant for that agent. Only a task grant can read traces: a room chat's message grant gets `403`.
 
+`RoomError` has an optional `code` when the server sends one. A `403` from a trace read carries one of these:
+
+| Code | When |
+|------|------|
+| `task_grant_required` | The grant is a room chat's message grant, not a task grant |
+| `task_not_active` | The grant's task isn't this agent's, or it is finished |
+| `trace_grant_required` | The room has no trace grant for that agent |
+
 | Node | Python | Route under `/api/v1/rooms/:room_id` |
 |------|--------|-------|
 | `evalMatches(deploymentId, params)` | `eval_matches(deployment_id, ...)` | `GET /agents/:deployment_id/eval-matches` |
